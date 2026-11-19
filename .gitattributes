@@ -1,0 +1,26 @@
+# Normalize line endings across Windows and Fedora KDE Linux
+* text=auto eol=lf
+
+# Force LF on source, shaders, config, and markdown files
+*.rs text eol=lf
+*.wgsl text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Windows scripts keep CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.hdr binary
+*.ttf binary
+*.otf binary
+*.ico binary

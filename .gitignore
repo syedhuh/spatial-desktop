@@ -1,0 +1,17 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Proof-of-concept / test logs
+*.log
+
+# OS & Editor clutter (Windows + Fedora Linux)
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.vscode/
+.idea/
