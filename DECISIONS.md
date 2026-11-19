@@ -1,0 +1,75 @@
+# Architectural Decision Records & Open Questions (`DECISIONS.md`)
+
+> **Document Role:** Living log of major technical decisions, evaluated alternatives, trade-offs, and unresolved validation questions requiring Phase 0 Proof-of-Concept benchmarking.
+
+---
+
+## 1. Confirmed Architectural Decisions (ADRs)
+
+### ADR-001: Viewport-Driven Mouse Navigation Without Webcam or VR Dependencies
+- **Status:** Accepted
+- **Context:** Early spatial desktop concepts often couple perspective to webcam head tracking or VR headsets. However, for an all-day desktop environment on a standard monitor, webcam tracking introduces CPU drain, lighting sensitivity, and viewing limits, while VR headsets require specialized hardware.
+- **Decision:** The user's virtual camera remains stationary at the origin $\mathbf{O} = (0, 0, 0)$ and rotates smoothly via **Mouse Right-Click + Drag** (with configurable sensitivity, spring-damper inertia, and optional auto-return modes). No webcam, eye tracking, or VR hardware is required.
+- **Consequences:** Frees 100% of CPU/GPU budget for crisp window rendering and allows a full $\sim 160^\circ$ wrap-around spatial workspace.
+
+---
+
+### ADR-002: Live OS Window Hosting via Virtual Display / Coordinate Parking + Native Cursor Routing
+- **Status:** Accepted (with Phase 0/4 Benchmark Gate)
+- **Context:** Modern desktop applications (Chrome, VS Code, File Explorer) must run as live, interactive 3D panels. Minimized windows stop rendering frames in Windows DWM, and synthetic background window messages (`PostMessage`) fail in Chromium/Electron applications that inspect global hardware cursor coordinates (`GetCursorPos()`).
+- **Alternatives Considered:**
+  1. *Pure `PostMessage(WM_MOUSE*)` injection:* Rejected as primary mechanism because Chromium/Electron ignore synthetic hover, drag-selection, and context menus when the OS cursor lies outside the window.
+  2. *Native-on-Focus 2D Carousel:* Rejected as the primary experience because the user wants genuine 3D interaction (clicking, typing, scrolling, resizing directly inside floating 3D panels).
+  3. *Virtual Display Hosting (`IddCx` VDD) / Off-Screen Coordinate Parking + Coordinate-Mapped Cursor Routing (`SetCursorPos` + `SendInput`) + Optional Native 2D Pop-Out Fallback:* **Selected.**
+- **Decision:** Keep captured OS windows un-minimized on a virtual secondary display (or off-viewport coordinate space), map 3D raycast hits $(u, v)$ to the application's actual 2D window coordinates, and route genuine OS-level pointer and keyboard input—while providing an optional one-click **Native 2D Pop-Out Fallback** for elevated (`Administrator`/UAC) or DRM-protected windows.
+
+---
+
+### ADR-003: Configurable Multi-Projection Camera & Curved Workspace Manifold
+- **Status:** Accepted (Parameters to be tuned in `POC-02`)
+- **Context:** Displaying a $160^\circ$ horizontal field of view simultaneously using a standard rectilinear perspective projection stretches peripheral windows by $>8\times$ and degrades text readability.
+- **Decision:**
+  1. Separate **Total Workspace Angular Span** ($\sim 160^\circ$ cylindrical/hemispherical workspace) from **Simultaneous Display FOV** ($\Theta_{\text{display}}$, configurable from $85^\circ$ focused mode up to $150^\circ\text{--}160^\circ$ overview mode).
+  2. Implement a **Configurable Multi-Projection Camera** supporting Standard Rectilinear ($\le 100^\circ$), General Panini / Cylindrical-Stereographic ($105^\circ\text{--}155^\circ$, keeping vertical window edges strictly straight), and variable-curvature window meshes.
+  3. Implement exact analytical inverse-projection raycasting so mouse clicks on Panini-projected 3D panels remain pixel-accurate.
+  4. Apply per-frame Mipmapping + 16x Anisotropic Filtering + Contrast Adaptive Sharpening (CAS) to preserve 10pt–12pt font readability.
+
+---
+
+### ADR-004: Modular Rust Workspace + `wgpu` (Vulkan Backend) with Explicit Native GPU Texture Interop
+- **Status:** Proposed Primary Candidate (Pending `POC-01` Validation Gate)
+- **Context:** We evaluated three candidates:
+  - *Candidate A:* Rust + `wgpu` (`wgpu-hal` Vulkan/DX12 zero-copy interop) + `windows-rs` / `pipewire-rs`.
+  - *Candidate B:* C++20 + SDL3 + DirectX 11/12 & Vulkan.
+  - *Candidate C:* Hybrid Godot 4 / Bevy + native capture plugin.
+- **Decision:** Select **Candidate A (Modular Rust Workspace with `wgpu` + `wgpu-hal` native texture interop)** as the primary architecture, validated first by a small Phase 0 proof of concept (`POC-01`). If `wgpu-hal` exhibits driver friction on any specific GPU during `POC-01`, the OS capture crate can invoke a thin C++20 D3D11/Vulkan interop shim via C-ABI without changing any upper crate contracts.
+
+---
+
+### ADR-005: Dual-Tier Fedora KDE Linux Integration (`Smithay` Nested Wayland + `PipeWire` DMA-BUF)
+- **Status:** Deferred (Planned Future Path — Phase 6 Only; No Stubs in Phases 0–5)
+- **Context:** Unlike Win32, Fedora KDE's Wayland compositor (KWin) prevents ordinary client apps from repositioning other windows or warping the global cursor without portal permission prompts.
+- **Decision:** During Phases 0–5, implement **only** the Windows backend alongside clean, OS-agnostic traits (`WindowCaptureProvider`, `OsWindowController`, `OsInputRouter`) in `spatial-core`—with zero Linux crate or stub code built early. Once the Windows spatial desktop base is solid in Phase 6, support Fedora Linux via:
+  - **Tier 1 (Embedded `Smithay` Wayland/XWayland Sub-Compositor):** Zero-copy `DMA-BUF` client surfaces and native `wl_pointer`/`wl_keyboard` forwarding with zero permission popups.
+  - **Tier 2 (`PipeWire` + `XDG ScreenCast Portal` + `libei`):** For mirroring pre-existing host KDE Plasma windows.
+
+---
+
+### ADR-006: Quota-Aware Execution Tiers (Pro Plan Guardrails)
+- **Status:** Accepted
+- **Context:** The user operates on a limited Pro plan quota. Running multi-agent swarms or parallel boards indiscriminately consumes tokens quickly, whereas certain core multi-crate milestones genuinely benefit from isolated parallel execution and peer verification.
+- **Decision:** Enforce a strict 3-tier execution policy documented in `../AGENTS.md` and `spatial-desktop/AGENTS.md`:
+  1. **Tier 1 — Direct Execution (Default):** Docs, small edits, `P1-01` trait lock, `P3-03` config persistence, single-file tweaks, interactive Win32 debugging.
+  2. **Tier 2 — Targeted Subagents (`invoke_subagent`, 1–2 workers max):** Self-contained work that does not need a shared message board (Phase 0 `POC-01`/`POC-02`, Phase 4 Windows integration, Phase 5 profiling/throttling).
+  3. **Tier 3 — Lean `swarm` (Hard 3-Condition Gate):** Only for heavy, high-complexity milestones splitting into `>= 2` independent crates/modules plus verification and benefiting from `workspace: "share"` Cargo build isolation—strictly capped at **2–3 builders + 1 verifier**, with dormant roles (`linux-integration-agent`) never spawned early. (Recommend `/teamwork` to the user when kicking off a fresh heavy milestone session.)
+
+---
+
+## 2. Unresolved Technical Questions (To Be Answered in Phase 0 PoCs)
+
+| ID | Open Technical Question | Validation Experiment | Target Phase |
+|---|---|---|---|
+| **OQ-01** | **D3D11 (WGC) $\rightarrow$ Vulkan (`wgpu-hal`) Shared Handle Sync Overhead:** Does importing a `Windows.Graphics.Capture` `ID3D11Texture2D` into `wgpu`'s Vulkan backend via `IDXGIResource1::CreateSharedHandle` (`VK_KHR_external_memory_win32`) perform identically to `wgpu`'s DX12 backend (`OpenSharedHandle`), or is one backend strictly lower latency on Windows GPUs? | Run `POC-01` comparing `wgpu` DX12 vs. Vulkan backend import latency over 1,000 captured 1080p60 frames. | **Phase 0 (`POC-01`)** |
+| **OQ-02** | **Optimal Default Displayed FOV & Panini Parameter ($d$) for Code Reading:** At what horizontal FOV ($\Theta_{\text{display}}$) and Panini compression factor ($d \in [0, 1]$) does a 12pt VS Code editor at virtual radius $r = 1.2\text{ m}$ start losing single-pixel glyph stroke clarity on a 1080p vs. 1440p monitor? | Run `POC-02` interactive testbed with side-by-side Rectilinear, Panini, and Curved Quad toggles and record user preference. | **Phase 0 (`POC-02`)** |
+| **OQ-03** | **Virtual Display Driver (`IddCx`) vs. Off-Viewport Coordinate Parking on Single-Monitor Windows:** When the user has not yet installed the optional `IddCx` Virtual Display Driver, what is the minimum visible pixel overlap (e.g., 1px anchor behind the borderless 3D window vs. off-screen coords) required so Windows 11 DWM never throttles background `WM_PAINT`/WGC frame rates for Chrome and VS Code? | Test both hosting strategies in `P4-02` across Chrome (DComp), VS Code (Electron), and File Explorer (WinUI3/Win32). | **Phase 4 (`P4-02`)** |
+| **OQ-04** | **Focus Handoff Without 3D Host Window Flicker:** When `SetCursorPos` + `SendInput` clicks a window hosted on the Virtual Display, Windows transfers foreground focus (`GetForegroundWindow`) to that target app. How do we ensure our borderless 3D window on Monitor 1 stays topmost and continues receiving raw mouse/keyboard hotkeys while the target app on Monitor 2 (Virtual Display) holds active keyboard focus? | Validate `WS_EX_TOPMOST` + raw input registration (`RegisterRawInputDevices` with `RIDEV_INPUTSINK`) + low-level mouse hook (`WH_MOUSE_LL`) in `P4-03`. | **Phase 4 (`P4-03`)** |
