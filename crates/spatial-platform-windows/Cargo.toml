@@ -1,0 +1,12 @@
+[package]
+name = "spatial-platform-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows 10/11 OS integration: Win32 window tracking, free-threaded WGC, DXGI->Vulkan zero-copy interop, IddCx VDD hosting, and SendInput."
+
+[dependencies]
+spatial-core.workspace = true
+
+# Win32 / WGC / DXGI dependencies (`windows.workspace = true`, `ash`, `d3d12`, `winapi`) will be
+# added under `[target.'cfg(windows)'.dependencies]` in Phase 4 (`P4-01`..`P4-04`).

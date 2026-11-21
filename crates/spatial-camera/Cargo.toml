@@ -1,0 +1,9 @@
+[package]
+name = "spatial-camera"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stationary orbit camera, critically damped smoothing, General Panini/Rectilinear projection, and analytical inverse raycasting."
+
+[dependencies]
+spatial-core.workspace = true

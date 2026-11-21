@@ -1,0 +1,9 @@
+[package]
+name = "spatial-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform configuration and workspace layout persistence."
+
+[dependencies]
+spatial-core.workspace = true

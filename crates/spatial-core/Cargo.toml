@@ -1,0 +1,9 @@
+[package]
+name = "spatial-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, OS-agnostic core spatial types, camera/projection defaults, and platform HAL trait contracts for spatial-desktop."
+
+# Intentionally zero external dependencies so all engine and platform crates share a clean contract.
+[dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "spatial-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wgpu rendering engine, zero-copy external texture importer, mipmap/16x anisotropic + CAS pipeline, and wide-FOV passes."
+
+[dependencies]
+spatial-core.workspace = true

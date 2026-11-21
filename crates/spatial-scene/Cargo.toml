@@ -1,0 +1,9 @@
+[package]
+name = "spatial-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimalist 3D horizon grid, 360-degree panorama skybox, flat/curved window meshes, and spatial cursor geometry."
+
+[dependencies]
+spatial-core.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "spatial-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SDF frosted-glass window chrome, bottom grab bars, top-right control pills, HUD, and quick app launcher."
+
+[dependencies]
+spatial-core.workspace = true

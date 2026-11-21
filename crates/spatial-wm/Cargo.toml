@@ -1,0 +1,9 @@
+[package]
+name = "spatial-wm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Spatial Window Manager handling cockpit & free-3D layouts, raycast hit-testing, focus tiers, depth, and tilt."
+
+[dependencies]
+spatial-core.workspace = true

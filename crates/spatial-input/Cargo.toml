@@ -1,0 +1,9 @@
+[package]
+name = "spatial-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Right-click vs. right-click-drag gesture disambiguator, spatial interaction state machine, and shortcut routing."
+
+[dependencies]
+spatial-core.workspace = true
