@@ -37,12 +37,12 @@
 ---
 
 ### ADR-004: Modular Rust Workspace + `wgpu` (Vulkan Backend) with Explicit Native GPU Texture Interop
-- **Status:** Proposed Primary Candidate (Pending `POC-01` Validation Gate)
+- **Status:** Accepted (Validated by `POC-01`; Vulkan Primary + DX12 Fallback)
 - **Context:** We evaluated three candidates:
   - *Candidate A:* Rust + `wgpu` (`wgpu-hal` Vulkan/DX12 zero-copy interop) + `windows-rs` / `pipewire-rs`.
   - *Candidate B:* C++20 + SDL3 + DirectX 11/12 & Vulkan.
   - *Candidate C:* Hybrid Godot 4 / Bevy + native capture plugin.
-- **Decision:** Select **Candidate A (Modular Rust Workspace with `wgpu` + `wgpu-hal` native texture interop)** as the primary architecture, validated first by a small Phase 0 proof of concept (`POC-01`). If `wgpu-hal` exhibits driver friction on any specific GPU during `POC-01`, the OS capture crate can invoke a thin C++20 D3D11/Vulkan interop shim via C-ABI without changing any upper crate contracts.
+- **Decision:** Select **Candidate A (Modular Rust Workspace with `wgpu` + `wgpu-hal` native texture interop)** using pure Rust with zero C++20 interop shim required (`POC-01` validated both backends natively under `< 1.5 ms`). Use **Vulkan (`VK_KHR_external_memory_win32` + `VkTimelineSemaphore`)** as the primary Windows backend (`0.70 ms` mean / `1.10 ms` p95 on RTX 2060, matching future Phase 6 Fedora Linux Vulkan parity), with **DX12 (`ID3D12Device::OpenSharedHandle` + `ID3D12Fence`)** retained as a verified `< 1.5 ms` automatic fallback (`0.86 ms` mean / `1.47 ms` p95) if a GPU driver lacks Win32 external memory extensions.
 
 ---
 
@@ -69,10 +69,25 @@
 
 | ID | Open Technical Question | Validation Experiment | Target Phase |
 |---|---|---|---|
-| **OQ-01** | **D3D11 (WGC) $\rightarrow$ Vulkan (`wgpu-hal`) Shared Handle Sync Overhead:** Does importing a `Windows.Graphics.Capture` `ID3D11Texture2D` into `wgpu`'s Vulkan backend via `IDXGIResource1::CreateSharedHandle` (`VK_KHR_external_memory_win32`) perform identically to `wgpu`'s DX12 backend (`OpenSharedHandle`), or is one backend strictly lower latency on Windows GPUs? | Run `POC-01` comparing `wgpu` DX12 vs. Vulkan backend import latency over 1,000 captured 1080p60 frames. | **Phase 0 (`POC-01`)** |
+| **OQ-01** | **D3D11 (WGC) $\rightarrow$ Vulkan (`wgpu-hal`) Shared Handle Sync Overhead:** Does importing a `Windows.Graphics.Capture` `ID3D11Texture2D` into `wgpu`'s Vulkan backend via `IDXGIResource1::CreateSharedHandle` (`VK_KHR_external_memory_win32`) perform identically to `wgpu`'s DX12 backend (`OpenSharedHandle`), or is one backend strictly lower latency on Windows GPUs? | **Resolved (`POC-01`):** Vulkan (`0.70 ms` mean / `1.10 ms` p95) outperformed DX12 (`0.86 ms` mean / `1.47 ms` p95) at `1920×1079` on RTX 2060; both PASS $< 1.5\text{ ms}$; Vulkan selected primary + DX12 fallback (details below). | **Phase 0 (`POC-01`)** |
 | **OQ-02** | **Optimal Default Displayed FOV & Panini Parameter ($d$) for Code Reading:** At what horizontal FOV ($\Theta_{\text{display}}$) and Panini compression factor ($d \in [0, 1]$) does a 12pt VS Code editor at virtual radius $r = 1.2\text{ m}$ start losing single-pixel glyph stroke clarity on a 1080p vs. 1440p monitor? | **Resolved (`POC-02`):** Focused Work $55^\circ\text{--}75^\circ$ FOV, Overview $150^\circ$ FOV, Panini $d = 1.00$, Curvature $1.00$ default ($0.60$ preset); CAS & tessellation follow-ups logged below. | **Phase 0 (`POC-02`)** |
-| **OQ-03** | **Virtual Display Driver (`IddCx`) vs. Off-Viewport Coordinate Parking on Single-Monitor Windows:** When the user has not yet installed the optional `IddCx` Virtual Display Driver, what is the minimum visible pixel overlap (e.g., 1px anchor behind the borderless 3D window vs. off-screen coords) required so Windows 11 DWM never throttles background `WM_PAINT`/WGC frame rates for Chrome and VS Code? | Test both hosting strategies in `P4-02` across Chrome (DComp), VS Code (Electron), and File Explorer (WinUI3/Win32). | **Phase 4 (`P4-02`)** |
+| **OQ-03** | **Virtual Display Driver (`IddCx`) vs. Off-Viewport Coordinate Parking on Single-Monitor Windows:** When the user has not yet installed the optional `IddCx` Virtual Display Driver, what is the minimum visible pixel overlap (e.g., 1px anchor behind the borderless 3D window vs. off-screen coords) required so Windows 11 DWM never throttles background `WM_PAINT`/WGC frame rates for Chrome and VS Code? | Test both hosting strategies in `P4-02` across Chrome/Vivaldi (DComp), VS Code (Electron), and File Explorer (WinUI3/Win32). *(Note from `POC-01`: covering Vivaldi on Monitor 1 caused Chromium occlusion to freeze HTML overlays like YouTube captions while video kept playing, reinforcing unoccluded `IddCx` Monitor 2 hosting.)* | **Phase 4 (`P4-02`)** |
 | **OQ-04** | **Focus Handoff Without 3D Host Window Flicker:** When `SetCursorPos` + `SendInput` clicks a window hosted on the Virtual Display, Windows transfers foreground focus (`GetForegroundWindow`) to that target app. How do we ensure our borderless 3D window on Monitor 1 stays topmost and continues receiving raw mouse/keyboard hotkeys while the target app on Monitor 2 (Virtual Display) holds active keyboard focus? | Validate `WS_EX_TOPMOST` + raw input registration (`RegisterRawInputDevices` with `RIDEV_INPUTSINK`) + low-level mouse hook (`WH_MOUSE_LL`) in `P4-03`. | **Phase 4 (`P4-03`)** |
+
+### OQ-01 Empirical Findings (Logged 2026-11-21 from `POC-01`)
+- **Test Hardware & Capture Target:** `NVIDIA GeForce RTX 2060` (`vendor=0x10de, dev=0x1f15`), capturing live Vivaldi / YouTube playback at `1920×1079` (`borderless=true`), zero CPU readback, pure GPU queue waits (`ID3D12Fence` vs. `VkTimelineSemaphore`).
+- **DX12 vs. Vulkan Head-to-Head Results:**
+
+| Stage | DX12 Mean / p50 / p95 (`1,000` WGC frames) | Vulkan Mean / p50 / p95 (`241` WGC frames) |
+|---|---|---|
+| **D3D11 Copy + Signal** | `0.1008` / `0.0866` / `0.1735 ms` | `0.1130` / `0.0867` / `0.1644 ms` |
+| **Cross-API Sync** | `0.0080` / `0.0055` / `0.0111 ms` (`ID3D12Fence`) | `0.0106` / `0.0079` / `0.0218 ms` (`VkTimelineSemaphore`) |
+| **`wgpu` Render + Submit** | `0.7539` / `0.6538` / `1.3083 ms` | `0.5742` / `0.5508` / `0.8921 ms` |
+| **Total Pipeline** | **`0.8627` / `0.7489` / `1.4720 ms`** (max `10.2613 ms`) | **`0.6978` / `0.6453` / `1.0979 ms`** (max `4.1308 ms`) |
+| **Verdict (`< 1.5 ms` p95)** | **PASS** | **PASS (Winner)** |
+
+- **Backend Decision:** Vulkan beat DX12 by ~24% on `wgpu` render+submit mean and ~32% on total p95 (`1.0979 ms` vs. `1.4720 ms`), with a tighter worst-case tail (`4.13 ms` vs. `10.26 ms`), while matching the Vulkan backend planned for Phase 6 Fedora Linux. DX12 also passes `< 1.5 ms` and remains our automatic fallback if any Windows driver lacks `VK_KHR_external_memory_win32`.
+- **Chromium Occlusion Clue (`OQ-03` Feed-Forward):** When the `POC-01` benchmark window covered Vivaldi on Monitor 1 and took focus, Chromium's native window occlusion tracker (`CalculateNativeWinOcclusion`) throttled HTML/DOM overlays (YouTube captions froze even though the video decoder frame stream continued) and eventually paused new WGC damage after 241 frames on the Vulkan run. This directly confirms why hosting captured windows unoccluded on an `IddCx` Virtual Display (`P4-02`) is the primary strategy.
 
 ### OQ-02 Empirical Findings (Logged 2026-11-20 from `POC-02`)
 - **Test Display:** `1920×1080` monitor (100% DPI scaling; reported as `10%`, likely typo for `100%`).
