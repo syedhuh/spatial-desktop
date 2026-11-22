@@ -7,3 +7,10 @@ description = "Main Spatial Desktop application binary wiring camera, renderer, 
 
 [dependencies]
 spatial-core.workspace = true
+spatial-camera.workspace = true
+spatial-renderer.workspace = true
+spatial-input.workspace = true
+spatial-wm.workspace = true
+spatial-platform-mock.workspace = true
+wgpu.workspace = true
+winit.workspace = true

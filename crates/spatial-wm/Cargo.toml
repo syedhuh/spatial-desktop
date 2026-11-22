@@ -7,3 +7,4 @@ description = "Spatial Window Manager handling cockpit & free-3D layouts, raycas
 
 [dependencies]
 spatial-core.workspace = true
+glam.workspace = true

@@ -7,3 +7,5 @@ description = "Minimalist 3D horizon grid, 360-degree panorama skybox, flat/curv
 
 [dependencies]
 spatial-core.workspace = true
+glam.workspace = true
+bytemuck.workspace = true

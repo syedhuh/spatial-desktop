@@ -7,3 +7,4 @@ description = "Deterministic 60 FPS procedural mock window capture, controller, 
 
 [dependencies]
 spatial-core.workspace = true
+fontdue.workspace = true

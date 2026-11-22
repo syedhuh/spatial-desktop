@@ -26,24 +26,24 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 spatial-core = { path = "crates/spatial-core" }
+spatial-camera = { path = "crates/spatial-camera" }
+spatial-renderer = { path = "crates/spatial-renderer" }
+spatial-scene = { path = "crates/spatial-scene" }
+spatial-wm = { path = "crates/spatial-wm" }
+spatial-input = { path = "crates/spatial-input" }
+spatial-platform-mock = { path = "crates/spatial-platform-mock" }
+glam = "0.29"
+wgpu = "=22.1.0"
+winit = "=0.30.5"
+bytemuck = { version = "1.19", features = ["derive"] }
+pollster = "0.3"
+fontdue = "0.9"
 
-# Pinned Phase 1-5 dependency versions (uncomment/add as each crate implements them so Cargo 1.100 stays 0-warning):
-# spatial-camera = { path = "crates/spatial-camera" }
-# spatial-renderer = { path = "crates/spatial-renderer" }
-# spatial-scene = { path = "crates/spatial-scene" }
-# spatial-wm = { path = "crates/spatial-wm" }
-# spatial-input = { path = "crates/spatial-input" }
+# Pinned Phase 3-5 dependency versions (uncomment/add as each crate implements them so Cargo 1.100 stays 0-warning):
 # spatial-ui = { path = "crates/spatial-ui" }
 # spatial-perf = { path = "crates/spatial-perf" }
 # spatial-config = { path = "crates/spatial-config" }
-# spatial-platform-mock = { path = "crates/spatial-platform-mock" }
 # spatial-platform-windows = { path = "crates/spatial-platform-windows" }
-# glam = "0.29"
-# wgpu = "=22.1.0"
-# winit = "=0.30.5"
-# bytemuck = { version = "1.19", features = ["derive"] }
-# pollster = "0.3"
-# fontdue = "0.9"
 # thiserror = "1.0"
 # bitflags = "2"
 # ash = "0.38"

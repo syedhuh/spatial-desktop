@@ -7,3 +7,4 @@ description = "Stationary orbit camera, critically damped smoothing, General Pan
 
 [dependencies]
 spatial-core.workspace = true
+glam.workspace = true

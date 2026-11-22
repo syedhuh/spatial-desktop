@@ -7,3 +7,10 @@ description = "wgpu rendering engine, zero-copy external texture importer, mipma
 
 [dependencies]
 spatial-core.workspace = true
+spatial-camera.workspace = true
+spatial-scene.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
