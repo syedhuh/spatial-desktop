@@ -1,6 +1,8 @@
 //! `wgpu` spatial rendering engine with mipmapped 16x anisotropic sampling and perceptual CAS (`P1-03`, `P1-04`, `P3-02`).
 
 mod backend;
+#[cfg(windows)]
+mod interop;
 mod mipmap;
 mod uniforms;
 
@@ -47,10 +49,23 @@ struct GpuWindowSlot {
     bind_group: wgpu::BindGroup,
 }
 
+#[cfg(windows)]
+struct ImportedWinSlot {
+    nt_handle: isize,
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 struct GpuInner {
     // Child GPU resources are declared before device/surface/instance so Drop runs safely.
     panel_meshes: HashMap<WindowSurfaceId, GpuPanelMesh>,
     window_slots: HashMap<WindowSurfaceId, GpuWindowSlot>,
+    #[cfg(windows)]
+    imported_textures: HashMap<WindowSurfaceId, ImportedWinSlot>,
+    #[cfg(windows)]
+    shared_sync: Option<(isize, interop::SharedGpuSync)>,
     fallback_tex_view: wgpu::TextureView,
     _fallback_tex: wgpu::Texture,
     cursor_vb: Option<(wgpu::Buffer, usize)>,
@@ -61,15 +76,21 @@ struct GpuInner {
     panel_bgl: wgpu::BindGroupLayout,
     aniso_16x_sampler: wgpu::Sampler,
     mipmap_shader: wgpu::ShaderModule,
+    srgb_blit_shader: wgpu::ShaderModule,
     mipmap_bgl: wgpu::BindGroupLayout,
     mipmap_sampler: wgpu::Sampler,
     mipmap_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    srgb_blit_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     grid_pipeline: wgpu::RenderPipeline,
     panel_pipeline: wgpu::RenderPipeline,
     depth_view: wgpu::TextureView,
     config: wgpu::SurfaceConfiguration,
     active_backend: wgpu::Backend,
     adapter_name: String,
+    vendor_id: u32,
+    device_id: u32,
+    #[cfg(windows)]
+    vulkan_ext_sem_enabled: bool,
     queue: wgpu::Queue,
     device: wgpu::Device,
     _adapter: wgpu::Adapter,
@@ -82,7 +103,13 @@ impl Drop for GpuInner {
         self.device.poll(wgpu::Maintain::Wait);
         self.panel_meshes.clear();
         self.window_slots.clear();
+        #[cfg(windows)]
+        {
+            self.imported_textures.clear();
+            self.shared_sync = None;
+        }
         self.mipmap_pipelines.clear();
+        self.srgb_blit_pipelines.clear();
         self.cursor_vb = None;
     }
 }
@@ -306,6 +333,12 @@ impl SpatialRenderer {
                 include_str!("../../../assets/shaders/mipmap_blit.wgsl").into(),
             ),
         });
+        let srgb_blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("spatial_srgb_blit_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../../assets/shaders/srgb_blit.wgsl").into(),
+            ),
+        });
         let mipmap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("spatial_mipmap_bgl"),
             entries: &[
@@ -377,6 +410,10 @@ impl SpatialRenderer {
             inner: Some(GpuInner {
                 panel_meshes: HashMap::new(),
                 window_slots: HashMap::new(),
+                #[cfg(windows)]
+                imported_textures: HashMap::new(),
+                #[cfg(windows)]
+                shared_sync: None,
                 fallback_tex_view,
                 _fallback_tex: fallback_tex,
                 cursor_vb: None,
@@ -387,15 +424,21 @@ impl SpatialRenderer {
                 panel_bgl,
                 aniso_16x_sampler,
                 mipmap_shader,
+                srgb_blit_shader,
                 mipmap_bgl,
                 mipmap_sampler,
                 mipmap_pipelines: HashMap::new(),
+                srgb_blit_pipelines: HashMap::new(),
                 grid_pipeline,
                 panel_pipeline,
                 depth_view,
                 config,
                 active_backend: init.active_backend,
                 adapter_name: init.adapter_name,
+                vendor_id: init.vendor_id,
+                device_id: init.device_id,
+                #[cfg(windows)]
+                vulkan_ext_sem_enabled: init.vulkan_ext_sem_enabled,
                 queue,
                 device,
                 _adapter: init.adapter,
@@ -425,6 +468,16 @@ impl SpatialRenderer {
     /// Returns the active GPU adapter display name.
     pub fn adapter_name(&self) -> &str {
         &self.gpu().adapter_name
+    }
+
+    /// Returns the PCI vendor ID of the active GPU adapter.
+    pub fn adapter_vendor_id(&self) -> u32 {
+        self.gpu().vendor_id
+    }
+
+    /// Returns the PCI device ID of the active GPU adapter.
+    pub fn adapter_device_id(&self) -> u32 {
+        self.gpu().device_id
     }
 
     /// Reconfigures the swapchain and depth target for new surface dimensions.
@@ -569,8 +622,182 @@ impl SpatialRenderer {
                     );
                 }
             }
-            ExternalGpuTexture::WindowsDxgiShared { .. } => {
-                // Phase 4 (`spatial-platform-windows`) will wire `wgpu-hal` Vulkan/DX12 shared handle import.
+            ExternalGpuTexture::WindowsDxgiShared {
+                nt_handle,
+                fence_nt_handle,
+                fence_value,
+                width,
+                height,
+                format: _,
+                resized,
+                frame_seq,
+            } => {
+                #[cfg(not(windows))]
+                {
+                    let _ = (nt_handle, fence_nt_handle, fence_value, width, height, resized, frame_seq);
+                    return;
+                }
+                #[cfg(windows)]
+                {
+                    if *nt_handle == 0 || *width == 0 || *height == 0 {
+                        return;
+                    }
+                    if let Some(slot) = gpu.window_slots.get(&id) {
+                        if slot.last_frame_seq == Some(*frame_seq)
+                            && !*resized
+                            && slot.width == *width
+                            && slot.height == *height
+                        {
+                            return;
+                        }
+                    }
+
+                    // 1. Lazily initialize GPU cross-API fence and queue-wait before sampling imported texture.
+                    let need_sync_init = gpu
+                        .shared_sync
+                        .as_ref()
+                        .map_or(true, |(h, _)| *h != *fence_nt_handle);
+                    if need_sync_init {
+                        let sync = interop::SharedGpuSync::init(
+                            &gpu.device,
+                            gpu.active_backend,
+                            gpu.vulkan_ext_sem_enabled,
+                            *fence_nt_handle,
+                        );
+                        gpu.shared_sync = Some((*fence_nt_handle, sync));
+                    }
+                    if let Some((_, sync)) = &gpu.shared_sync {
+                        if let Err(err) = sync.wait_before_blit(&gpu.device, *fence_value) {
+                            eprintln!("[spatial-renderer] fence sync warning: {err}");
+                        }
+                    }
+
+                    // 2. Import (or re-import on resize/handle rotation) the shared DXGI NT handle zero-copy.
+                    let need_reimport = gpu.imported_textures.get(&id).map_or(true, |imp| {
+                        *resized
+                            || imp.nt_handle != *nt_handle
+                            || imp.width != *width
+                            || imp.height != *height
+                    });
+                    if need_reimport {
+                        if gpu.imported_textures.contains_key(&id) {
+                            gpu.device.poll(wgpu::Maintain::Wait);
+                            gpu.imported_textures.remove(&id);
+                        }
+                        let imported_tex = match interop::import_shared_texture(
+                            &gpu.device,
+                            gpu.active_backend,
+                            *nt_handle,
+                            *width,
+                            *height,
+                        ) {
+                            Ok(tex) => tex,
+                            Err(err) => {
+                                eprintln!(
+                                    "[spatial-renderer] shared handle import error ({id:?}): {err}"
+                                );
+                                return;
+                            }
+                        };
+                        let view = imported_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                        gpu.imported_textures.insert(
+                            id,
+                            ImportedWinSlot {
+                                nt_handle: *nt_handle,
+                                width: *width,
+                                height: *height,
+                                _texture: imported_tex,
+                                view,
+                            },
+                        );
+                    }
+
+                    // 3. Ensure renderer-owned mipmapped Bgra8UnormSrgb target slot exists for crisp 16x aniso + CAS.
+                    let target_format = wgpu::TextureFormat::Bgra8UnormSrgb;
+                    let mip_count = compute_mip_level_count(*width, *height);
+                    let need_slot_tex = gpu.window_slots.get(&id).map_or(true, |slot| {
+                        slot.texture.is_none()
+                            || slot.width != *width
+                            || slot.height != *height
+                            || slot.format != target_format
+                            || slot.mip_count != mip_count
+                    });
+
+                    if need_slot_tex {
+                        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("spatial_wgc_mipmapped_srgb_tex"),
+                            size: wgpu::Extent3d {
+                                width: *width,
+                                height: *height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: mip_count,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: target_format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                        });
+                        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                        if let Some(slot) = gpu.window_slots.get_mut(&id) {
+                            slot.bind_group = create_panel_bind_group(
+                                &gpu.device,
+                                &gpu.panel_bgl,
+                                &slot.uniform_buf,
+                                &view,
+                                &gpu.aniso_16x_sampler,
+                            );
+                            slot.texture = Some(tex);
+                            slot.width = *width;
+                            slot.height = *height;
+                            slot.format = target_format;
+                            slot.mip_count = mip_count;
+                        } else {
+                            let uniform_buf = create_panel_uniform_buf(&gpu.device);
+                            let bind_group = create_panel_bind_group(
+                                &gpu.device,
+                                &gpu.panel_bgl,
+                                &uniform_buf,
+                                &view,
+                                &gpu.aniso_16x_sampler,
+                            );
+                            gpu.window_slots.insert(
+                                id,
+                                GpuWindowSlot {
+                                    width: *width,
+                                    height: *height,
+                                    format: target_format,
+                                    mip_count,
+                                    last_frame_seq: None,
+                                    texture: Some(tex),
+                                    uniform_buf,
+                                    bind_group,
+                                },
+                            );
+                        }
+                    }
+
+                    // 4. Blit imported Bgra8Unorm -> Bgra8UnormSrgb mip 0 (exact gamma), then generate GPU mip chain.
+                    let imported_view = &gpu.imported_textures.get(&id).expect("imported checked").view;
+                    let slot = gpu.window_slots.get_mut(&id).expect("slot ensured");
+                    let target_tex = slot.texture.as_ref().expect("slot texture ensured");
+                    blit_srgb_and_mipmaps(
+                        &gpu.device,
+                        &gpu.queue,
+                        &gpu.srgb_blit_shader,
+                        &gpu.mipmap_shader,
+                        &gpu.mipmap_bgl,
+                        &gpu.mipmap_sampler,
+                        &mut gpu.srgb_blit_pipelines,
+                        &mut gpu.mipmap_pipelines,
+                        imported_view,
+                        target_tex,
+                        target_format,
+                        mip_count,
+                    );
+                    slot.last_frame_seq = Some(*frame_seq);
+                }
             }
         }
     }
@@ -580,6 +807,13 @@ impl SpatialRenderer {
         let gpu = self.gpu_mut();
         gpu.window_slots.remove(&id);
         gpu.panel_meshes.remove(&id);
+        #[cfg(windows)]
+        {
+            if gpu.imported_textures.contains_key(&id) {
+                gpu.device.poll(wgpu::Maintain::Wait);
+                gpu.imported_textures.remove(&id);
+            }
+        }
     }
 
     /// Renders the horizon grid, all visible 3D window panels, and the optional 3D cursor ring.
@@ -911,6 +1145,93 @@ fn upload_mip0(queue: &wgpu::Queue, tex: &wgpu::Texture, width: u32, height: u32
     );
 }
 
+fn get_or_create_blit_pipeline<'a>(
+    device: &wgpu::Device,
+    label: &str,
+    shader: &wgpu::ShaderModule,
+    bgl: &wgpu::BindGroupLayout,
+    pipelines: &'a mut HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    format: wgpu::TextureFormat,
+) -> &'a wgpu::RenderPipeline {
+    pipelines.entry(format).or_insert_with(|| {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[bgl],
+            push_constant_ranges: &[],
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: "vs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: "fs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        })
+    })
+}
+
+fn encode_fullscreen_blit(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    src_view: &wgpu::TextureView,
+    dst_view: &wgpu::TextureView,
+) {
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("spatial_blit_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(src_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("spatial_blit_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst_view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_gpu_mipmaps(
     device: &wgpu::Device,
@@ -927,41 +1248,14 @@ fn generate_gpu_mipmaps(
         return;
     }
 
-    let pipeline = pipelines.entry(format).or_insert_with(|| {
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("spatial_mipmap_pipeline_layout"),
-            bind_group_layouts: &[mipmap_bgl],
-            push_constant_ranges: &[],
-        });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("spatial_mipmap_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: mipmap_shader,
-                entry_point: "vs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: mipmap_shader,
-                entry_point: "fs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        })
-    });
+    let pipeline = get_or_create_blit_pipeline(
+        device,
+        "spatial_mipmap_pipeline",
+        mipmap_shader,
+        mipmap_bgl,
+        pipelines,
+        format,
+    );
 
     let views: Vec<wgpu::TextureView> = (0..mip_count)
         .map(|mip| {
@@ -983,38 +1277,92 @@ fn generate_gpu_mipmaps(
     });
 
     for dst_mip in 1..mip_count as usize {
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("spatial_mipmap_bg"),
-            layout: mipmap_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&views[dst_mip - 1]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(mipmap_sampler),
-                },
-            ],
-        });
+        encode_fullscreen_blit(
+            device,
+            &mut encoder,
+            pipeline,
+            mipmap_bgl,
+            mipmap_sampler,
+            &views[dst_mip - 1],
+            &views[dst_mip],
+        );
+    }
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("spatial_mipmap_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &views[dst_mip],
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
+    queue.submit(std::iter::once(encoder.finish()));
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn blit_srgb_and_mipmaps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    srgb_blit_shader: &wgpu::ShaderModule,
+    mipmap_shader: &wgpu::ShaderModule,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    srgb_pipelines: &mut HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    mipmap_pipelines: &mut HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    src_imported_view: &wgpu::TextureView,
+    dst_tex: &wgpu::Texture,
+    dst_format: wgpu::TextureFormat,
+    mip_count: u32,
+) {
+    let srgb_pipeline = get_or_create_blit_pipeline(
+        device,
+        "spatial_srgb_blit_pipeline",
+        srgb_blit_shader,
+        bgl,
+        srgb_pipelines,
+        dst_format,
+    );
+    let mipmap_pipeline = get_or_create_blit_pipeline(
+        device,
+        "spatial_mipmap_pipeline",
+        mipmap_shader,
+        bgl,
+        mipmap_pipelines,
+        dst_format,
+    );
+
+    let views: Vec<wgpu::TextureView> = (0..mip_count)
+        .map(|mip| {
+            dst_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("spatial_wgc_mip_view"),
+                format: None,
+                dimension: None,
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+            })
+        })
+        .collect();
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("spatial_wgc_srgb_mip_encoder"),
+    });
+
+    encode_fullscreen_blit(
+        device,
+        &mut encoder,
+        srgb_pipeline,
+        bgl,
+        sampler,
+        src_imported_view,
+        &views[0],
+    );
+
+    for dst_mip in 1..mip_count as usize {
+        encode_fullscreen_blit(
+            device,
+            &mut encoder,
+            mipmap_pipeline,
+            bgl,
+            sampler,
+            &views[dst_mip - 1],
+            &views[dst_mip],
+        );
     }
 
     queue.submit(std::iter::once(encoder.finish()));
@@ -1154,6 +1502,12 @@ mod tests {
             label: Some("test_mipmap_shader"),
             source: wgpu::ShaderSource::Wgsl(
                 include_str!("../../../assets/shaders/mipmap_blit.wgsl").into(),
+            ),
+        });
+        let _srgb_blit = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test_srgb_blit_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../../assets/shaders/srgb_blit.wgsl").into(),
             ),
         });
         device.poll(wgpu::Maintain::Wait);

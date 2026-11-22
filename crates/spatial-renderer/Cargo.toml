@@ -14,3 +14,8 @@ wgpu.workspace = true
 winit.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ash.workspace = true
+d3d12.workspace = true
+winapi.workspace = true

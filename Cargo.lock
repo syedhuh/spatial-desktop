@@ -1588,6 +1588,7 @@ dependencies = [
  "spatial-core",
  "spatial-input",
  "spatial-platform-mock",
+ "spatial-platform-windows",
  "spatial-renderer",
  "spatial-wm",
  "wgpu",
@@ -1640,19 +1641,23 @@ name = "spatial-platform-windows"
 version = "0.1.0"
 dependencies = [
  "spatial-core",
+ "windows",
 ]
 
 [[package]]
 name = "spatial-renderer"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
+ "d3d12",
  "glam",
  "pollster",
  "spatial-camera",
  "spatial-core",
  "spatial-scene",
  "wgpu",
+ "winapi",
  "winit",
 ]
 

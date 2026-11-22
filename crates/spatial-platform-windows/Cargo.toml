@@ -8,5 +8,27 @@ description = "Windows 10/11 OS integration: Win32 window tracking, free-threade
 [dependencies]
 spatial-core.workspace = true
 
-# Win32 / WGC / DXGI dependencies (`windows.workspace = true`, `ash`, `d3d12`, `winapi`) will be
-# added under `[target.'cfg(windows)'.dependencies]` in Phase 4 (`P4-01`..`P4-04`).
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+]

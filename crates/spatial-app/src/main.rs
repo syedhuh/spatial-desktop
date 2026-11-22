@@ -1,4 +1,4 @@
-//! Spatial Desktop main application binary wiring camera, renderer, WM, input, and mock platform.
+//! Spatial Desktop main application binary wiring camera, renderer, WM, input, and OS platform backends.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -6,11 +6,14 @@ use std::time::Instant;
 
 use spatial_camera::{OrbitCamera, ProjectionPreset};
 use spatial_core::{
-    CameraAutoReturnMode, GpuBackendPreference, MouseButton, OsInputRouter, OsWindowController,
-    OsWindowLifecycleEvent, SpatialWindowPose, WindowCaptureProvider, WindowSurfaceId,
+    CameraAutoReturnMode, CaptureError, ExternalGpuTexture, GpuBackendPreference, MouseButton,
+    OsInputRouter, OsWindowController, OsWindowLifecycleEvent, PlatformError, SpatialWindowPose,
+    WindowCaptureProvider, WindowSurfaceHit, WindowSurfaceId,
 };
 use spatial_input::{GestureConfig, InputDisambiguator, ModifiersState, PointerAction};
 use spatial_platform_mock::MockPlatform;
+#[cfg(windows)]
+use spatial_platform_windows::{WindowsPlatform, WindowsPlatformConfig};
 use spatial_renderer::{RenderPanelInput, SpatialRenderer};
 use spatial_wm::{DetailedPanelHit, LayoutPreset, PanelHitRegion, SpatialWindowManager};
 use winit::application::ApplicationHandler;
@@ -18,6 +21,8 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState as WinitModifiers, PhysicalKey};
+#[cfg(windows)]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 /// Orbit camera mouse sensitivity in radians per pixel.
@@ -31,11 +36,263 @@ const CURVATURE_STEP_PER_SCROLL: f32 = 0.10;
 /// Camera FOV step in degrees per scroll wheel detent when `Right-Hold + Scroll` or `Ctrl+Shift+Scroll` is used.
 const FOV_STEP_PER_SCROLL_DEG: f32 = 5.0;
 
+#[derive(Debug, Clone)]
+struct LaunchArgs {
+    use_mock: bool,
+    backend: GpuBackendPreference,
+    max_windows: usize,
+    title_filter: Option<String>,
+}
+
+impl Default for LaunchArgs {
+    fn default() -> Self {
+        Self {
+            use_mock: cfg!(not(windows)),
+            backend: GpuBackendPreference::VulkanPrimaryWithDx12Fallback,
+            max_windows: 6,
+            title_filter: None,
+        }
+    }
+}
+
+impl LaunchArgs {
+    fn from_env() -> Self {
+        let mut cfg = Self::default();
+        let mut it = std::env::args().skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--mock" => cfg.use_mock = true,
+                "--windows" => cfg.use_mock = false,
+                "--backend" => {
+                    if let Some(val) = it.next() {
+                        cfg.backend = match val.to_ascii_lowercase().as_str() {
+                            "vulkan" | "vk" => GpuBackendPreference::VulkanOnly,
+                            "dx12" | "d3d12" => GpuBackendPreference::Dx12Only,
+                            _ => GpuBackendPreference::VulkanPrimaryWithDx12Fallback,
+                        };
+                    }
+                }
+                "--max-windows" => {
+                    if let Some(val) = it.next() {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cfg.max_windows = n.clamp(1, 16);
+                        }
+                    }
+                }
+                "--filter" | "--window" => {
+                    if let Some(val) = it.next() {
+                        cfg.title_filter = Some(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+}
+
+enum ActivePlatform {
+    Mock(MockPlatform),
+    #[cfg(windows)]
+    Windows(WindowsPlatform),
+}
+
+impl ActivePlatform {
+    fn mode_badge(&self) -> &'static str {
+        match self {
+            Self::Mock(_) => "MOCK",
+            #[cfg(windows)]
+            Self::Windows(_) => "WIN-LIVE",
+        }
+    }
+
+    fn tick_elapsed(&mut self) {
+        if let Self::Mock(mock) = self {
+            mock.tick_elapsed();
+        }
+    }
+}
+
+impl WindowCaptureProvider for ActivePlatform {
+    fn start_capture(&mut self, id: WindowSurfaceId, target_fps: u32) -> Result<(), CaptureError> {
+        match self {
+            Self::Mock(p) => p.start_capture(id, target_fps),
+            #[cfg(windows)]
+            Self::Windows(p) => p.start_capture(id, target_fps),
+        }
+    }
+
+    fn set_capture_throttle(
+        &mut self,
+        id: WindowSurfaceId,
+        target_fps: u32,
+    ) -> Result<(), CaptureError> {
+        match self {
+            Self::Mock(p) => p.set_capture_throttle(id, target_fps),
+            #[cfg(windows)]
+            Self::Windows(p) => p.set_capture_throttle(id, target_fps),
+        }
+    }
+
+    fn acquire_latest_frame(
+        &mut self,
+        id: WindowSurfaceId,
+        last_seq: u64,
+    ) -> Result<Option<ExternalGpuTexture>, CaptureError> {
+        match self {
+            Self::Mock(p) => p.acquire_latest_frame(id, last_seq),
+            #[cfg(windows)]
+            Self::Windows(p) => p.acquire_latest_frame(id, last_seq),
+        }
+    }
+
+    fn stop_capture(&mut self, id: WindowSurfaceId) {
+        match self {
+            Self::Mock(p) => p.stop_capture(id),
+            #[cfg(windows)]
+            Self::Windows(p) => p.stop_capture(id),
+        }
+    }
+}
+
+impl OsWindowController for ActivePlatform {
+    fn poll_window_events(&mut self) -> Vec<OsWindowLifecycleEvent> {
+        match self {
+            Self::Mock(p) => p.poll_window_events(),
+            #[cfg(windows)]
+            Self::Windows(p) => p.poll_window_events(),
+        }
+    }
+
+    fn host_window_in_spatial_space(&mut self, id: WindowSurfaceId) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.host_window_in_spatial_space(id),
+            #[cfg(windows)]
+            Self::Windows(p) => p.host_window_in_spatial_space(id),
+        }
+    }
+
+    fn request_pixel_resize(
+        &mut self,
+        id: WindowSurfaceId,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.request_pixel_resize(id, width_px, height_px),
+            #[cfg(windows)]
+            Self::Windows(p) => p.request_pixel_resize(id, width_px, height_px),
+        }
+    }
+
+    fn activate_window_focus(&mut self, id: WindowSurfaceId) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.activate_window_focus(id),
+            #[cfg(windows)]
+            Self::Windows(p) => p.activate_window_focus(id),
+        }
+    }
+
+    fn set_native_2d_popout(
+        &mut self,
+        id: WindowSurfaceId,
+        popped_out: bool,
+    ) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.set_native_2d_popout(id, popped_out),
+            #[cfg(windows)]
+            Self::Windows(p) => p.set_native_2d_popout(id, popped_out),
+        }
+    }
+}
+
+impl OsInputRouter for ActivePlatform {
+    fn route_pointer_move(&mut self, hit: WindowSurfaceHit) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.route_pointer_move(hit),
+            #[cfg(windows)]
+            Self::Windows(p) => p.route_pointer_move(hit),
+        }
+    }
+
+    fn route_pointer_button(
+        &mut self,
+        hit: WindowSurfaceHit,
+        button: MouseButton,
+        pressed: bool,
+    ) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.route_pointer_button(hit, button, pressed),
+            #[cfg(windows)]
+            Self::Windows(p) => p.route_pointer_button(hit, button, pressed),
+        }
+    }
+
+    fn route_pointer_scroll(
+        &mut self,
+        hit: WindowSurfaceHit,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<(), PlatformError> {
+        match self {
+            Self::Mock(p) => p.route_pointer_scroll(hit, delta_x, delta_y),
+            #[cfg(windows)]
+            Self::Windows(p) => p.route_pointer_scroll(hit, delta_x, delta_y),
+        }
+    }
+
+    fn set_camera_orbit_cursor_lock(&mut self, locked: bool) {
+        match self {
+            Self::Mock(p) => p.set_camera_orbit_cursor_lock(locked),
+            #[cfg(windows)]
+            Self::Windows(p) => p.set_camera_orbit_cursor_lock(locked),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn extract_native_hwnd(window: &Window) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer) -> ActivePlatform {
+    #[cfg(windows)]
+    if !args.use_mock {
+        let cfg = WindowsPlatformConfig {
+            adapter_vendor_id: renderer.adapter_vendor_id(),
+            adapter_device_id: renderer.adapter_device_id(),
+            exclude_hwnd: extract_native_hwnd(window),
+            title_filter: args.title_filter.clone(),
+            max_windows: args.max_windows,
+        };
+        match WindowsPlatform::new(cfg) {
+            Ok(win_platform) => return ActivePlatform::Windows(win_platform),
+            Err(err) => {
+                eprintln!("[spatial-app] WindowsPlatform init failed ({err}); falling back to MockPlatform");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (args, window, renderer);
+
+    let mut mock = MockPlatform::new();
+    // Keep idle mock waveform/cursor-blink redraws lightweight (10 FPS) while clicks/scrolls stay instant.
+    mock.set_idle_animation_fps_cap(Some(10));
+    ActivePlatform::Mock(mock)
+}
+
 fn main() {
+    let args = LaunchArgs::from_env();
     let event_loop = EventLoop::new().expect("failed to create winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
 
-    let mut app = SpatialDesktopApp::default();
+    let mut app = SpatialDesktopApp {
+        args,
+        runtime: None,
+    };
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("[spatial-app] event loop error: {err}");
     }
@@ -47,7 +304,7 @@ struct AppRuntime {
     camera: OrbitCamera,
     wm: SpatialWindowManager,
     input: InputDisambiguator,
-    platform: MockPlatform,
+    platform: ActivePlatform,
     last_frame_seqs: HashMap<WindowSurfaceId, u64>,
     last_throttled_fps: HashMap<WindowSurfaceId, u32>,
     popped_out_windows: Vec<WindowSurfaceId>,
@@ -64,15 +321,13 @@ struct AppRuntime {
 }
 
 impl AppRuntime {
-    fn new(window: Arc<Window>) -> Self {
-        let renderer = SpatialRenderer::new(&window, GpuBackendPreference::VulkanPrimaryWithDx12Fallback)
+    fn new(window: Arc<Window>, args: &LaunchArgs) -> Self {
+        let renderer = SpatialRenderer::new(&window, args.backend)
             .expect("failed to initialize wgpu SpatialRenderer");
 
         let camera = OrbitCamera::new();
         let mut wm = SpatialWindowManager::new();
-        let mut platform = MockPlatform::new();
-        // Keep idle mock waveform/cursor-blink redraws lightweight (10 FPS) while clicks/scrolls stay instant.
-        platform.set_idle_animation_fps_cap(Some(10));
+        let mut platform = build_platform(args, &window, &renderer);
 
         for ev in platform.poll_window_events() {
             wm.apply_lifecycle_event(ev);
@@ -89,19 +344,40 @@ impl AppRuntime {
         let mut last_throttled_fps = HashMap::new();
         for win in wm.windows() {
             let fps = win.focus_tier.recommended_capture_fps();
-            let _ = platform.start_capture(win.metadata.id, fps);
+            if let Err(err) = platform.start_capture(win.metadata.id, fps) {
+                eprintln!(
+                    "[spatial-app] Warning: skipping capture for '{}' ({err})",
+                    win.metadata.title
+                );
+            }
             let _ = platform.host_window_in_spatial_space(win.metadata.id);
             last_throttled_fps.insert(win.metadata.id, fps);
         }
 
         println!("========================================================================");
-        println!("Spatial Desktop — Core Engine (Phase 1-2 Mock Workspace)");
+        println!(
+            "Spatial Desktop — {} Mode (P4-01 Zero-Copy WGC + Phase 1-2 Core)",
+            platform.mode_badge()
+        );
         println!(
             "  GPU Adapter  : {} ({:?})",
             renderer.adapter_name(),
             renderer.active_backend()
         );
-        println!("  Windows      : {} mock windows loaded", wm.windows().len());
+        println!(
+            "  Windows      : {} window(s) tracked (CLI: --windows | --mock | --filter <text>)",
+            wm.windows().len()
+        );
+        for (i, w) in wm.windows().iter().enumerate() {
+            println!(
+                "    [{}] '{}' ({}x{}, {})",
+                i + 1,
+                w.metadata.title,
+                w.metadata.pixel_size[0],
+                w.metadata.pixel_size[1],
+                w.metadata.app_identifier
+            );
+        }
         println!("Controls:");
         println!("  [Right-Drag]       : Orbit camera (inverted by default; toggle with [I])");
         println!("  [Right-Click]      : Context quick menu trigger (<= 4 px release)");
@@ -439,13 +715,33 @@ impl AppRuntime {
         self.platform.tick_elapsed();
 
         for ev in self.platform.poll_window_events() {
-            if let OsWindowLifecycleEvent::Closed(id) = ev {
-                self.renderer.remove_window_texture(id);
-                self.last_frame_seqs.remove(&id);
-                self.last_throttled_fps.remove(&id);
-                self.popped_out_windows.retain(|&p| p != id);
+            match ev {
+                OsWindowLifecycleEvent::Closed(id) => {
+                    self.renderer.remove_window_texture(id);
+                    self.last_frame_seqs.remove(&id);
+                    self.last_throttled_fps.remove(&id);
+                    self.popped_out_windows.retain(|&p| p != id);
+                    self.wm.apply_lifecycle_event(OsWindowLifecycleEvent::Closed(id));
+                }
+                OsWindowLifecycleEvent::Created(meta) => {
+                    let id = meta.id;
+                    self.wm
+                        .apply_lifecycle_event(OsWindowLifecycleEvent::Created(meta));
+                    if self.wm.layout_preset() != LayoutPreset::Free3d {
+                        self.wm.apply_layout_preset(self.wm.layout_preset());
+                    }
+                    self.sync_platform_focus_and_throttles();
+                    if let Some(win) = self.wm.get(id) {
+                        let fps = win.focus_tier.recommended_capture_fps();
+                        let _ = self.platform.start_capture(id, fps);
+                        let _ = self.platform.host_window_in_spatial_space(id);
+                        self.last_throttled_fps.insert(id, fps);
+                    }
+                }
+                other => {
+                    self.wm.apply_lifecycle_event(other);
+                }
             }
-            self.wm.apply_lifecycle_event(ev);
         }
 
         self.sync_platform_focus_and_throttles();
@@ -538,7 +834,8 @@ impl AppRuntime {
             format!(" | Popped2D: {}", self.popped_out_windows.len())
         };
         self.window.set_title(&format!(
-            "Spatial Desktop | {:.0} FPS ({:.1} ms) | {:?} | FOV {:.0}° | d={:.2} | CAS {} | Curve {:.2} | Focus: {}{}",
+            "Spatial Desktop [{}] | {:.0} FPS ({:.1} ms) | {:?} | FOV {:.0}° | d={:.2} | CAS {} | Curve {:.2} | Focus: {}{}",
+            self.platform.mode_badge(),
             self.fps_ema,
             self.frame_ms_ema,
             self.renderer.active_backend(),
@@ -552,8 +849,8 @@ impl AppRuntime {
     }
 }
 
-#[derive(Default)]
 struct SpatialDesktopApp {
+    args: LaunchArgs,
     runtime: Option<AppRuntime>,
 }
 
@@ -570,7 +867,7 @@ impl ApplicationHandler for SpatialDesktopApp {
                 .create_window(attrs)
                 .expect("failed to create main window"),
         );
-        self.runtime = Some(AppRuntime::new(window));
+        self.runtime = Some(AppRuntime::new(window, &self.args));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -654,7 +951,12 @@ impl ApplicationHandler for SpatialDesktopApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(rt) = self.runtime.take() {
-            rt.renderer.shutdown();
+            let AppRuntime {
+                renderer, platform, ..
+            } = rt;
+            // Release all imported Vulkan/DX12 shared resources before WGC drops NT handles.
+            renderer.shutdown();
+            drop(platform);
         }
     }
 }
