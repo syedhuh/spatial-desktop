@@ -24,6 +24,7 @@ pub struct MockPlatform {
     cursor_lock_transitions: usize,
     routed_event_count: usize,
     last_tick_instant: Instant,
+    idle_anim_fps_cap: Option<u32>,
 }
 
 impl Default for MockPlatform {
@@ -46,6 +47,7 @@ impl MockPlatform {
             cursor_lock_transitions: 0,
             routed_event_count: 0,
             last_tick_instant: Instant::now(),
+            idle_anim_fps_cap: None,
         };
 
         let win1 = platform.spawn_window(
@@ -149,31 +151,36 @@ impl MockPlatform {
         Ok(())
     }
 
+    /// Caps background/idle animation ticks to `max_fps` while leaving input-driven redraws uncapped.
+    pub fn set_idle_animation_fps_cap(&mut self, max_fps: Option<u32>) {
+        self.idle_anim_fps_cap = max_fps;
+    }
+
     /// Deterministically advances live window animations and throttled frame capture by `dt_secs`.
     pub fn tick(&mut self, dt_secs: f32) {
         let dt = dt_secs.max(0.0);
         if dt == 0.0 {
             return;
         }
-        let focused_id = self.focused_id;
-        for (&id, win) in &mut self.windows {
+        let fps_cap = self.idle_anim_fps_cap;
+        for win in self.windows.values_mut() {
             if let Some(ref mut click) = win.last_click {
                 click.age_secs += dt;
             }
-            if !win.capturing || win.target_fps == 0 {
+            let eff_fps = match fps_cap {
+                Some(cap) => win.target_fps.min(cap),
+                None => win.target_fps,
+            };
+            if !win.capturing || eff_fps == 0 {
                 continue;
             }
             win.anim_time_secs += dt;
-            let interval = 1.0 / win.target_fps as f32;
+            let interval = 1.0 / eff_fps as f32;
             win.capture_accum_secs += dt;
             if win.capture_accum_secs + 1e-5 >= interval {
                 win.capture_accum_secs = (win.capture_accum_secs - interval).rem_euclid(interval);
                 win.tick_count = win.tick_count.saturating_add(1);
-                win.render(
-                    &mut self.scratch_canvas,
-                    &mut self.text_renderer,
-                    focused_id == Some(id),
-                );
+                win.dirty = true;
             }
         }
     }
@@ -401,16 +408,16 @@ impl OsWindowController for MockPlatform {
 
 impl OsInputRouter for MockPlatform {
     fn route_pointer_move(&mut self, hit: WindowSurfaceHit) -> Result<(), PlatformError> {
-        let is_focused = self.focused_id == Some(hit.window_id);
         let win = self
             .windows
             .get_mut(&hit.window_id)
             .ok_or(PlatformError::WindowNotFound(hit.window_id))?;
         self.routed_event_count += 1;
         let px = Self::clamp_hit_px(win, hit);
-        win.hover_px = Some(px);
-        win.dirty = true;
-        win.render(&mut self.scratch_canvas, &mut self.text_renderer, is_focused);
+        if win.hover_px != Some(px) {
+            win.hover_px = Some(px);
+            win.dirty = true;
+        }
         Ok(())
     }
 
@@ -420,7 +427,6 @@ impl OsInputRouter for MockPlatform {
         button: MouseButton,
         pressed: bool,
     ) -> Result<(), PlatformError> {
-        let is_focused = self.focused_id == Some(hit.window_id);
         let win = self
             .windows
             .get_mut(&hit.window_id)
@@ -433,7 +439,6 @@ impl OsInputRouter for MockPlatform {
             win.hover_px = Some(px);
             win.dirty = true;
         }
-        win.render(&mut self.scratch_canvas, &mut self.text_renderer, is_focused);
         Ok(())
     }
 
@@ -443,7 +448,6 @@ impl OsInputRouter for MockPlatform {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<(), PlatformError> {
-        let is_focused = self.focused_id == Some(hit.window_id);
         let win = self
             .windows
             .get_mut(&hit.window_id)
@@ -452,7 +456,6 @@ impl OsInputRouter for MockPlatform {
         let px = Self::clamp_hit_px(win, hit);
         win.hover_px = Some(px);
         win.apply_scroll(delta_x, delta_y);
-        win.render(&mut self.scratch_canvas, &mut self.text_renderer, is_focused);
         Ok(())
     }
 

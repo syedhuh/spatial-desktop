@@ -238,7 +238,37 @@ impl SpatialWindowManager {
 
         match preset {
             LayoutPreset::Free3d => {
-                for win in &mut self.windows {
+                // Multi-depth, staggered-elevation 3D studio arrangement with flat/tilted side panels.
+                const SLOTS: [(f32, f32, f32, f32, f32, f32); 4] = [
+                    // (az_deg, el_deg, radius_m, yaw_tilt_deg, pitch_tilt_deg, curvature)
+                    (0.0, -2.0, 1.05, 0.0, 3.0, 0.25),
+                    (-36.0, 10.0, 1.48, 12.0, -6.0, 0.0),
+                    (38.0, -5.0, 1.38, -14.0, 4.0, 0.0),
+                    (68.0, 11.0, 1.65, -16.0, -5.0, 0.0),
+                ];
+                for (i, win) in self.windows.iter_mut().enumerate() {
+                    let (az_deg, el_deg, radius_m, yaw_tilt_deg, pitch_tilt_deg, curv) =
+                        if i < SLOTS.len() {
+                            SLOTS[i]
+                        } else {
+                            let extra = i - SLOTS.len();
+                            let ring = (extra / 2 + 1) as f32;
+                            let sign = if extra % 2 == 0 { -1.0 } else { 1.0 };
+                            (
+                                sign * (58.0 + 28.0 * ring),
+                                if extra % 2 == 0 { 8.0 } else { -8.0 },
+                                1.55 + 0.12 * ring,
+                                -sign * 14.0,
+                                if extra % 2 == 0 { -4.0 } else { 4.0 },
+                                0.0,
+                            )
+                        };
+                    win.pose.azimuth_rad = wrap_angle_rad(az_deg.to_radians());
+                    win.pose.elevation_rad = el_deg.to_radians();
+                    win.pose.radius_m = radius_m;
+                    win.pose.local_yaw_tilt_rad = yaw_tilt_deg.to_radians();
+                    win.pose.local_pitch_tilt_rad = pitch_tilt_deg.to_radians();
+                    win.pose.curvature = curv;
                     win.pose = win.pose.clamped();
                 }
             }
@@ -591,12 +621,18 @@ mod tests {
         assert!((wm.windows()[0].pose.azimuth_rad.to_degrees() - (-28.0)).abs() < 1e-3);
         assert!((wm.windows()[1].pose.azimuth_rad.to_degrees() - 28.0).abs() < 1e-3);
 
-        // Drag window and switch to Free3d preserving custom pose.
-        wm.drag_window_spherical(WindowSurfaceId(1), 0.15, 0.10);
-        let dragged_az = wm.get(WindowSurfaceId(1)).unwrap().pose.azimuth_rad;
+        // Switch to Free3d -> staggered multi-depth, elevation, tilt, and free drag still works.
         wm.apply_layout_preset(LayoutPreset::Free3d);
         assert_eq!(wm.layout_preset(), LayoutPreset::Free3d);
-        assert!((wm.get(WindowSurfaceId(1)).unwrap().pose.azimuth_rad - dragged_az).abs() < 1e-6);
+        assert!((wm.windows()[0].pose.radius_m - 1.05).abs() < 1e-4);
+        assert!((wm.windows()[1].pose.radius_m - 1.48).abs() < 1e-4);
+        assert!((wm.windows()[1].pose.elevation_rad.to_degrees() - 10.0).abs() < 1e-3);
+        let free_az_before = wm.get(WindowSurfaceId(1)).unwrap().pose.azimuth_rad;
+        wm.drag_window_spherical(WindowSurfaceId(1), 0.15, 0.10);
+        assert!(
+            (wm.get(WindowSurfaceId(1)).unwrap().pose.azimuth_rad - (free_az_before + 0.15)).abs()
+                < 1e-5
+        );
 
         // Depth clamping [MIN_RADIUS_M, MAX_RADIUS_M].
         wm.adjust_window_depth(WindowSurfaceId(1), -10.0);
@@ -605,7 +641,7 @@ mod tests {
         assert!((wm.get(WindowSurfaceId(1)).unwrap().pose.radius_m - MAX_RADIUS_M).abs() < 1e-6);
 
         // Individual curvature override detaches from global curvature.
-        wm.adjust_window_curvature(WindowSurfaceId(2), -0.40);
+        wm.adjust_window_curvature(WindowSurfaceId(2), 0.60);
         assert!((wm.get(WindowSurfaceId(2)).unwrap().pose.curvature - 0.60).abs() < 1e-6);
         assert!(!wm.get(WindowSurfaceId(2)).unwrap().global_curvature);
         wm.set_global_curvature(0.25);

@@ -60,6 +60,10 @@ struct GpuInner {
     camera_buf: wgpu::Buffer,
     panel_bgl: wgpu::BindGroupLayout,
     aniso_16x_sampler: wgpu::Sampler,
+    mipmap_shader: wgpu::ShaderModule,
+    mipmap_bgl: wgpu::BindGroupLayout,
+    mipmap_sampler: wgpu::Sampler,
+    mipmap_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     grid_pipeline: wgpu::RenderPipeline,
     panel_pipeline: wgpu::RenderPipeline,
     depth_view: wgpu::TextureView,
@@ -78,6 +82,7 @@ impl Drop for GpuInner {
         self.device.poll(wgpu::Maintain::Wait);
         self.panel_meshes.clear();
         self.window_slots.clear();
+        self.mipmap_pipelines.clear();
         self.cursor_vb = None;
     }
 }
@@ -295,6 +300,44 @@ impl SpatialRenderer {
             border_color: None,
         });
 
+        let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("spatial_mipmap_blit_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../../assets/shaders/mipmap_blit.wgsl").into(),
+            ),
+        });
+        let mipmap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("spatial_mipmap_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let mipmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("spatial_mipmap_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         let fallback_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("spatial_fallback_1x1"),
             size: wgpu::Extent3d {
@@ -343,6 +386,10 @@ impl SpatialRenderer {
                 camera_buf,
                 panel_bgl,
                 aniso_16x_sampler,
+                mipmap_shader,
+                mipmap_bgl,
+                mipmap_sampler,
+                mipmap_pipelines: HashMap::new(),
                 grid_pipeline,
                 panel_pipeline,
                 depth_view,
@@ -424,9 +471,6 @@ impl SpatialRenderer {
                     }
                 }
 
-                let mips =
-                    generate_rgba8_mip_chain(*width, *height, pixels, is_srgb_pixel_format(*format));
-
                 let can_reuse_tex = gpu
                     .window_slots
                     .get(&id)
@@ -441,7 +485,18 @@ impl SpatialRenderer {
                 if can_reuse_tex {
                     let slot = gpu.window_slots.get_mut(&id).expect("slot checked");
                     let tex = slot.texture.as_ref().expect("texture checked");
-                    upload_mip_chain(&gpu.queue, tex, &mips);
+                    upload_mip0(&gpu.queue, tex, *width, *height, &pixels[..expected]);
+                    generate_gpu_mipmaps(
+                        &gpu.device,
+                        &gpu.queue,
+                        &gpu.mipmap_shader,
+                        &gpu.mipmap_bgl,
+                        &gpu.mipmap_sampler,
+                        &mut gpu.mipmap_pipelines,
+                        tex,
+                        wgpu_format,
+                        mip_count,
+                    );
                     slot.last_frame_seq = Some(*frame_seq);
                     return;
                 }
@@ -457,10 +512,23 @@ impl SpatialRenderer {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu_format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                 });
-                upload_mip_chain(&gpu.queue, &tex, &mips);
+                upload_mip0(&gpu.queue, &tex, *width, *height, &pixels[..expected]);
+                generate_gpu_mipmaps(
+                    &gpu.device,
+                    &gpu.queue,
+                    &gpu.mipmap_shader,
+                    &gpu.mipmap_bgl,
+                    &gpu.mipmap_sampler,
+                    &mut gpu.mipmap_pipelines,
+                    &tex,
+                    wgpu_format,
+                    mip_count,
+                );
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
                 if let Some(slot) = gpu.window_slots.get_mut(&id) {
@@ -821,28 +889,135 @@ fn create_panel_bind_group(
     })
 }
 
-fn upload_mip_chain(queue: &wgpu::Queue, tex: &wgpu::Texture, mips: &[(u32, u32, Vec<u8>)]) {
-    for (level, (mw, mh, bytes)) in mips.iter().enumerate() {
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: tex,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * *mw),
-                rows_per_image: Some(*mh),
-            },
-            wgpu::Extent3d {
-                width: *mw,
-                height: *mh,
-                depth_or_array_layers: 1,
-            },
-        );
+fn upload_mip0(queue: &wgpu::Queue, tex: &wgpu::Texture, width: u32, height: u32, bytes: &[u8]) {
+    queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_gpu_mipmaps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mipmap_shader: &wgpu::ShaderModule,
+    mipmap_bgl: &wgpu::BindGroupLayout,
+    mipmap_sampler: &wgpu::Sampler,
+    pipelines: &mut HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    tex: &wgpu::Texture,
+    format: wgpu::TextureFormat,
+    mip_count: u32,
+) {
+    if mip_count <= 1 {
+        return;
     }
+
+    let pipeline = pipelines.entry(format).or_insert_with(|| {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("spatial_mipmap_pipeline_layout"),
+            bind_group_layouts: &[mipmap_bgl],
+            push_constant_ranges: &[],
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spatial_mipmap_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: mipmap_shader,
+                entry_point: "vs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: mipmap_shader,
+                entry_point: "fs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        })
+    });
+
+    let views: Vec<wgpu::TextureView> = (0..mip_count)
+        .map(|mip| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("spatial_mipmap_view"),
+                format: None,
+                dimension: None,
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+            })
+        })
+        .collect();
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("spatial_mipmap_encoder"),
+    });
+
+    for dst_mip in 1..mip_count as usize {
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("spatial_mipmap_bg"),
+            layout: mipmap_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&views[dst_mip - 1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(mipmap_sampler),
+                },
+            ],
+        });
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("spatial_mipmap_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &views[dst_mip],
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
 }
 
 #[cfg(test)]
@@ -973,6 +1148,12 @@ mod tests {
             label: Some("test_panel_shader"),
             source: wgpu::ShaderSource::Wgsl(
                 include_str!("../../../assets/shaders/panel.wgsl").into(),
+            ),
+        });
+        let _mipmap = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test_mipmap_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../../assets/shaders/mipmap_blit.wgsl").into(),
             ),
         });
         device.poll(wgpu::Maintain::Wait);

@@ -48,10 +48,14 @@ struct AppRuntime {
     platform: MockPlatform,
     last_frame_seqs: HashMap<WindowSurfaceId, u64>,
     last_throttled_fps: HashMap<WindowSurfaceId, u32>,
+    popped_out_windows: Vec<WindowSurfaceId>,
     current_hover: Option<DetailedPanelHit>,
     grabbed_window: Option<WindowSurfaceId>,
     show_cas: bool,
     gentle_arc_mode: bool,
+    invert_orbit_drag: bool,
+    fps_ema: f32,
+    frame_ms_ema: f32,
     start_instant: Instant,
     last_frame_instant: Instant,
     last_title_update: Instant,
@@ -65,6 +69,8 @@ impl AppRuntime {
         let camera = OrbitCamera::new();
         let mut wm = SpatialWindowManager::new();
         let mut platform = MockPlatform::new();
+        // Keep idle mock waveform/cursor-blink redraws lightweight (10 FPS) while clicks/scrolls stay instant.
+        platform.set_idle_animation_fps_cap(Some(10));
 
         for ev in platform.poll_window_events() {
             wm.apply_lifecycle_event(ev);
@@ -95,16 +101,17 @@ impl AppRuntime {
         );
         println!("  Windows      : {} mock windows loaded", wm.windows().len());
         println!("Controls:");
-        println!("  [Right-Drag]       : Orbit camera (critically damped, > 4 px threshold)");
+        println!("  [Right-Drag]       : Orbit camera (inverted by default; toggle with [I])");
         println!("  [Right-Click]      : Context quick menu trigger (<= 4 px release)");
         println!("  [Left-Click]       : Focus/click window client | Drag top bar | Click [X]");
         println!("  [Scroll]           : Scroll hovered window | Alt+Scroll depth | Ctrl+Scroll curve");
         println!("  [1 / 2 / 3]        : Rectilinear (68d) / Balanced (110d) / Wide Cockpit (150d)");
-        println!("  [P / Q / E]        : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D");
+        println!("  [P / Q / E]        : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D Studio");
         println!("  [ [ / ] ]          : Cycle focused window backward / forward");
         println!("  [C] / [S] / [M]    : Toggle CAS / Curvature (1.0 vs 0.6) / Auto-Return mode");
-        println!("  [N]                : Toggle Native 2D Pop-Out on focused window");
-        println!("  [R] or [Alt+Space] : Recenter camera | [- / +] Adjust FOV | [Esc] Exit");
+        println!("  [N] / [Shift+N]    : Pop out focused window to 2D / Restore popped window to 3D");
+        println!("  [I] / [R]          : Toggle Invert Right-Drag / Recenter camera ([Alt+Space])");
+        println!("  [- / +] / [Esc]    : Adjust FOV / Exit");
         println!("========================================================================");
 
         let now = Instant::now();
@@ -117,10 +124,14 @@ impl AppRuntime {
             platform,
             last_frame_seqs: HashMap::new(),
             last_throttled_fps,
+            popped_out_windows: Vec::new(),
             current_hover: None,
             grabbed_window: None,
             show_cas: true,
             gentle_arc_mode: false,
+            invert_orbit_drag: true,
+            fps_ema: 60.0,
+            frame_ms_ema: 16.7,
             start_instant: now,
             last_frame_instant: now,
             last_title_update: now,
@@ -173,8 +184,12 @@ impl AppRuntime {
                     self.platform.set_camera_orbit_cursor_lock(true);
                 }
                 PointerAction::UpdateOrbit { dx_px, dy_px } => {
-                    self.camera
-                        .apply_orbit_delta(dx_px, dy_px, ORBIT_SENSITIVITY_RAD_PER_PX);
+                    let sign = if self.invert_orbit_drag { -1.0 } else { 1.0 };
+                    self.camera.apply_orbit_delta(
+                        dx_px * sign,
+                        dy_px * sign,
+                        ORBIT_SENSITIVITY_RAD_PER_PX,
+                    );
                 }
                 PointerAction::EndOrbit => {
                     self.camera.set_dragging(false);
@@ -201,6 +216,7 @@ impl AppRuntime {
                                 self.renderer.remove_window_texture(win_id);
                                 self.last_frame_seqs.remove(&win_id);
                                 self.last_throttled_fps.remove(&win_id);
+                                self.popped_out_windows.retain(|&id| id != win_id);
                                 self.current_hover = None;
                                 println!("[WM] Closed window {:?}", win_id);
                                 continue;
@@ -338,12 +354,49 @@ impl AppRuntime {
                 }
             }
             KeyCode::KeyN => {
-                if let Some(id) = self.wm.focused_id() {
+                if mods.shift {
+                    let to_restore = std::mem::take(&mut self.popped_out_windows);
+                    let mut last_restored = None;
+                    for id in to_restore {
+                        if self.wm.toggle_native_2d_popout(id) == Some(false) {
+                            let _ = self.platform.set_native_2d_popout(id, false);
+                            last_restored = Some(id);
+                        }
+                    }
+                    if let Some(id) = last_restored {
+                        self.wm.focus_window(id, self.camera.yaw_rad(), hfov);
+                        let _ = self.platform.activate_window_focus(id);
+                        println!("[WM] Restored popped-out windows back into 3D (focused {:?})", id);
+                    }
+                } else if let Some(id) = self.wm.focused_id() {
                     if let Some(popped) = self.wm.toggle_native_2d_popout(id) {
                         let _ = self.platform.set_native_2d_popout(id, popped);
-                        println!("[WM] Window {:?} Native 2D Pop-Out -> {}", id, popped);
+                        if popped {
+                            self.popped_out_windows.push(id);
+                            println!(
+                                "[WM] Window {:?} popped to Native 2D (press [N] again or [Shift+N] to restore to 3D)",
+                                id
+                            );
+                        }
                     }
+                } else if let Some(id) = self.popped_out_windows.pop() {
+                    if self.wm.toggle_native_2d_popout(id) == Some(false) {
+                        let _ = self.platform.set_native_2d_popout(id, false);
+                        self.wm.focus_window(id, self.camera.yaw_rad(), hfov);
+                        let _ = self.platform.activate_window_focus(id);
+                        println!("[WM] Restored window {:?} from Native 2D back into 3D", id);
+                    }
+                } else if let Some(id) = self.wm.cycle_focus(1, self.camera.yaw_rad(), hfov) {
+                    let _ = self.platform.activate_window_focus(id);
+                    println!("[WM] Focused -> {:?}", id);
                 }
+            }
+            KeyCode::KeyI => {
+                self.invert_orbit_drag = !self.invert_orbit_drag;
+                println!(
+                    "[Input] Invert Right-Drag Orbit -> {}",
+                    if self.invert_orbit_drag { "ON" } else { "OFF" }
+                );
             }
             KeyCode::KeyR => {
                 self.camera.recenter();
@@ -365,11 +418,16 @@ impl AppRuntime {
 
     fn render_tick(&mut self) {
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_frame_instant)
-            .as_secs_f32()
-            .min(0.1);
+        let raw_dt = now.duration_since(self.last_frame_instant).as_secs_f32();
+        let dt = raw_dt.min(0.1);
         self.last_frame_instant = now;
+
+        if raw_dt > 1e-4 {
+            let inst_ms = raw_dt * 1000.0;
+            let inst_fps = (1.0 / raw_dt).min(1000.0);
+            self.frame_ms_ema = self.frame_ms_ema * 0.90 + inst_ms * 0.10;
+            self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
+        }
 
         self.camera.update(dt);
         self.platform.tick_elapsed();
@@ -379,6 +437,7 @@ impl AppRuntime {
                 self.renderer.remove_window_texture(id);
                 self.last_frame_seqs.remove(&id);
                 self.last_throttled_fps.remove(&id);
+                self.popped_out_windows.retain(|&p| p != id);
             }
             self.wm.apply_lifecycle_event(ev);
         }
@@ -467,14 +526,22 @@ impl AppRuntime {
             .map(|w| w.metadata.title.as_str())
             .unwrap_or("None");
         let _uptime = self.start_instant.elapsed().as_secs();
+        let pop_suffix = if self.popped_out_windows.is_empty() {
+            String::new()
+        } else {
+            format!(" | Popped2D: {}", self.popped_out_windows.len())
+        };
         self.window.set_title(&format!(
-            "Spatial Desktop | {:?} | FOV {:.0}° | d={:.2} | CAS {} | Curve {:.2} | Focus: {}",
+            "Spatial Desktop | {:.0} FPS ({:.1} ms) | {:?} | FOV {:.0}° | d={:.2} | CAS {} | Curve {:.2} | Focus: {}{}",
+            self.fps_ema,
+            self.frame_ms_ema,
             self.renderer.active_backend(),
             self.camera.fov_deg(),
             self.camera.panini_d(),
             if self.show_cas { "ON" } else { "OFF" },
             self.wm.global_curvature(),
-            focused_title
+            focused_title,
+            pop_suffix
         ));
     }
 }
