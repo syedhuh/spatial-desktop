@@ -39,6 +39,7 @@ pub enum PointerAction {
     PassScroll { delta_x: f32, delta_y: f32 },
     AdjustDepth { delta_steps: f32 },
     AdjustCurvature { delta_steps: f32 },
+    AdjustFov { delta_steps: f32 },
     BeginWindowGrab,
     UpdateWindowGrab { dx_px: f32, dy_px: f32 },
     EndWindowGrab,
@@ -47,7 +48,10 @@ pub enum PointerAction {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum RightButtonState {
     Idle,
-    PendingRightClick { start_pos: [f32; 2] },
+    PendingRightClick {
+        start_pos: [f32; 2],
+        suppress_menu: bool,
+    },
     Orbiting,
 }
 
@@ -112,7 +116,7 @@ impl InputDisambiguator {
         self.cursor_pos = pos;
 
         match self.right_state {
-            RightButtonState::PendingRightClick { start_pos } => {
+            RightButtonState::PendingRightClick { start_pos, .. } => {
                 let dist = (pos[0] - start_pos[0]).hypot(pos[1] - start_pos[1]);
                 if dist > self.config.drag_threshold_px {
                     self.right_state = RightButtonState::Orbiting;
@@ -156,14 +160,21 @@ impl InputDisambiguator {
                 return Vec::new();
             }
             if self.right_state == RightButtonState::Idle {
-                self.right_state = RightButtonState::PendingRightClick { start_pos: pos };
+                self.right_state = RightButtonState::PendingRightClick {
+                    start_pos: pos,
+                    suppress_menu: false,
+                };
             }
             Vec::new()
         } else {
             match self.right_state {
-                RightButtonState::PendingRightClick { .. } => {
+                RightButtonState::PendingRightClick { suppress_menu, .. } => {
                     self.right_state = RightButtonState::Idle;
-                    vec![PointerAction::OpenQuickMenu { cursor: pos }]
+                    if suppress_menu {
+                        Vec::new()
+                    } else {
+                        vec![PointerAction::OpenQuickMenu { cursor: pos }]
+                    }
                 }
                 RightButtonState::Orbiting => {
                     self.right_state = RightButtonState::Idle;
@@ -220,12 +231,32 @@ impl InputDisambiguator {
         vec![PointerAction::PassButton { button, pressed }]
     }
 
-    /// Routes scroll wheel deltas to depth adjustment (`Alt`), curvature adjustment (`Ctrl`), or OS passthrough.
+    /// Routes scroll wheel deltas to FOV zoom (`Right-Hold` or `Ctrl+Shift`), depth (`Alt`),
+    /// curvature (`Ctrl`), or OS passthrough.
     pub fn on_scroll(&mut self, delta_x: f32, delta_y: f32) -> PointerAction {
-        if self.is_orbiting() || self.is_grabbing_window() {
+        if self.is_grabbing_window() {
             return PointerAction::None;
         }
-        if self.modifiers.alt {
+        match &mut self.right_state {
+            RightButtonState::PendingRightClick { suppress_menu, .. } => {
+                *suppress_menu = true;
+                return PointerAction::AdjustFov {
+                    delta_steps: delta_y,
+                };
+            }
+            RightButtonState::Orbiting => {
+                return PointerAction::AdjustFov {
+                    delta_steps: delta_y,
+                };
+            }
+            RightButtonState::Idle => {}
+        }
+
+        if self.modifiers.ctrl && self.modifiers.shift {
+            PointerAction::AdjustFov {
+                delta_steps: delta_y,
+            }
+        } else if self.modifiers.alt {
             PointerAction::AdjustDepth {
                 delta_steps: delta_y,
             }
@@ -347,11 +378,53 @@ mod tests {
             PointerAction::AdjustCurvature { delta_steps: -1.0 }
         );
 
-        // While orbiting, scroll is suppressed.
+        // Ctrl + Shift + Scroll adjusts camera FOV.
+        input.set_modifiers(ModifiersState {
+            alt: false,
+            ctrl: true,
+            shift: true,
+        });
+        assert_eq!(
+            input.on_scroll(0.0, 1.5),
+            PointerAction::AdjustFov { delta_steps: 1.5 }
+        );
+
+        // While orbiting with Right-Hold, scroll also adjusts camera FOV.
+        input.set_modifiers(ModifiersState::default());
         input.on_right_button(true, [0.0, 0.0]);
         input.on_pointer_move([10.0, 0.0]);
         assert!(input.is_orbiting());
-        assert_eq!(input.on_scroll(0.0, 1.0), PointerAction::None);
+        assert_eq!(
+            input.on_scroll(0.0, 1.0),
+            PointerAction::AdjustFov { delta_steps: 1.0 }
+        );
+    }
+
+    #[test]
+    fn right_hold_scroll_adjusts_fov_and_suppresses_quick_menu() {
+        let mut input = InputDisambiguator::default();
+
+        // Stationary Right-Hold + Scroll -> adjusts FOV and suppresses QuickMenu on release.
+        assert!(input.on_right_button(true, [150.0, 150.0]).is_empty());
+        assert_eq!(
+            input.on_scroll(0.0, 2.0),
+            PointerAction::AdjustFov { delta_steps: 2.0 }
+        );
+        assert!(input.on_right_button(false, [150.0, 150.0]).is_empty());
+
+        // Right-Hold + Scroll followed by >4px drag still seamlessly transitions into orbit.
+        assert!(input.on_right_button(true, [100.0, 100.0]).is_empty());
+        assert_eq!(
+            input.on_scroll(0.0, -1.0),
+            PointerAction::AdjustFov { delta_steps: -1.0 }
+        );
+        let drag = input.on_pointer_move([110.0, 100.0]);
+        assert!(drag.contains(&PointerAction::BeginOrbit));
+        assert!(input.is_orbiting());
+        assert_eq!(
+            input.on_right_button(false, [110.0, 100.0]),
+            vec![PointerAction::EndOrbit]
+        );
     }
 
     #[test]

@@ -28,6 +28,8 @@ const GRAB_SENSITIVITY_RAD_PER_PX: f32 = 0.0022;
 const DEPTH_STEP_PER_SCROLL_M: f32 = 0.08;
 /// Curvature step per scroll wheel detent when `Ctrl + Scroll` is held.
 const CURVATURE_STEP_PER_SCROLL: f32 = 0.10;
+/// Camera FOV step in degrees per scroll wheel detent when `Right-Hold + Scroll` or `Ctrl+Shift+Scroll` is used.
+const FOV_STEP_PER_SCROLL_DEG: f32 = 5.0;
 
 fn main() {
     let event_loop = EventLoop::new().expect("failed to create winit event loop");
@@ -104,7 +106,7 @@ impl AppRuntime {
         println!("  [Right-Drag]       : Orbit camera (inverted by default; toggle with [I])");
         println!("  [Right-Click]      : Context quick menu trigger (<= 4 px release)");
         println!("  [Left-Click]       : Focus/click window client | Drag top bar | Click [X]");
-        println!("  [Scroll]           : Scroll hovered window | Alt+Scroll depth | Ctrl+Scroll curve");
+        println!("  [Scroll]           : Window scroll | Alt Depth | Ctrl Curve | RMB/Ctrl+Shift FOV");
         println!("  [1 / 2 / 3]        : Rectilinear (68d) / Balanced (110d) / Wide Cockpit (150d)");
         println!("  [P / Q / E]        : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D Studio");
         println!("  [ [ / ] ]          : Cycle focused window backward / forward");
@@ -257,6 +259,10 @@ impl AppRuntime {
                         self.wm
                             .adjust_window_curvature(id, delta_steps * CURVATURE_STEP_PER_SCROLL);
                     }
+                }
+                PointerAction::AdjustFov { delta_steps } => {
+                    self.camera
+                        .adjust_fov_deg(-delta_steps * FOV_STEP_PER_SCROLL_DEG);
                 }
                 PointerAction::BeginWindowGrab => {
                     self.refresh_hover();
