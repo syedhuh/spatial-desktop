@@ -5,6 +5,10 @@ pub mod capture;
 #[cfg(windows)]
 pub mod hooks;
 #[cfg(windows)]
+pub mod journal;
+#[cfg(windows)]
+pub mod parking;
+#[cfg(windows)]
 pub mod platform;
 #[cfg(windows)]
 pub mod window_enum;
@@ -13,6 +17,15 @@ pub use spatial_core::{
     ExternalGpuTexture, OsInputRouter, OsWindowController, WindowCaptureProvider,
 };
 
+#[cfg(windows)]
+pub use journal::{
+    default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
+    ParkedWindowRecord,
+};
+#[cfg(windows)]
+pub use parking::{
+    enumerate_monitors, resolve_parking_target, ActiveParkingTarget, MonitorInfo, ParkingPreference,
+};
 #[cfg(windows)]
 pub use platform::{hwnd_to_surface_id, surface_id_to_hwnd, WindowsPlatform, WindowsPlatformConfig};
 #[cfg(windows)]

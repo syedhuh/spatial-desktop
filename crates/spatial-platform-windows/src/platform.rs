@@ -1,6 +1,7 @@
-//! `WindowsPlatform` implementation of `WindowCaptureProvider`, `OsWindowController`, and `OsInputRouter` (`P4-01`).
+//! `WindowsPlatform` implementation of `WindowCaptureProvider`, `OsWindowController`, and `OsInputRouter` (`P4-01`, `P4-02`).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,11 +13,19 @@ use spatial_core::{
 
 use crate::capture::{SharedD3d11Producer, WindowWgcStream};
 use crate::hooks::WinEventWatcher;
+use crate::journal::{
+    default_journal_path, install_inprocess_recovery_hooks, restore_all_from_journal,
+    restore_window_record, write_journal_atomic, ParkedWindowRecord,
+};
+use crate::parking::{
+    enumerate_monitors, park_window_hwnd, resize_window_hwnd, resolve_parking_target,
+    snapshot_window_record, ActiveParkingTarget, ParkingPreference,
+};
 use crate::window_enum::{enumerate_capturable_windows, Win32WindowInfo};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Configuration for initializing live Windows capture & window tracking (`P4-01`).
+/// Configuration for initializing live Windows capture & window tracking (`P4-01`, `P4-02`).
 #[derive(Debug, Clone)]
 pub struct WindowsPlatformConfig {
     /// PCI VendorId of the active `wgpu` GPU adapter for shared D3D11 device matching.
@@ -29,6 +38,10 @@ pub struct WindowsPlatformConfig {
     pub title_filter: Option<String>,
     /// Maximum number of top-level desktop windows to discover concurrently.
     pub max_windows: usize,
+    /// Virtual display / off-viewport parking policy (`P4-02`).
+    pub parking_preference: ParkingPreference,
+    /// Optional override for the crash-recovery journal file (`active_windows.json`).
+    pub journal_path: Option<PathBuf>,
 }
 
 impl Default for WindowsPlatformConfig {
@@ -39,6 +52,8 @@ impl Default for WindowsPlatformConfig {
             exclude_hwnd: None,
             title_filter: None,
             max_windows: 6,
+            parking_preference: ParkingPreference::Auto,
+            journal_path: None,
         }
     }
 }
@@ -76,9 +91,81 @@ struct WindowsState {
     focused_id: Option<WindowSurfaceId>,
     last_reconcile: Instant,
     cursor_locked: bool,
+    parking_target: ActiveParkingTarget,
+    journal_path: PathBuf,
+    parked_records: BTreeMap<WindowSurfaceId, ParkedWindowRecord>,
+    slot_counter: usize,
+}
+
+impl Drop for WindowsState {
+    fn drop(&mut self) {
+        self.restore_all_hosted_windows();
+    }
 }
 
 impl WindowsState {
+    fn flush_journal(&self) {
+        let records: Vec<ParkedWindowRecord> = self.parked_records.values().cloned().collect();
+        if let Err(err) = write_journal_atomic(&self.journal_path, &records) {
+            eprintln!("[spatial-platform-windows] Warning: failed to persist journal: {err}");
+        }
+    }
+
+    fn restore_all_hosted_windows(&mut self) {
+        if !self.parked_records.is_empty() {
+            let mut restored = 0usize;
+            for rec in self.parked_records.values() {
+                if restore_window_record(rec, false) {
+                    restored += 1;
+                }
+            }
+            self.parked_records.clear();
+            println!(
+                "[spatial-platform-windows] Restored {restored} hosted window(s) to original monitor coordinates."
+            );
+        }
+        let _ = restore_all_from_journal(&self.journal_path);
+    }
+
+    fn host_window_internal(&mut self, id: WindowSurfaceId) -> Result<(), PlatformError> {
+        let (hwnd, title, pixel_size, skip_parking) = {
+            let win = self
+                .windows
+                .get_mut(&id)
+                .ok_or(PlatformError::WindowNotFound(id))?;
+            win.hosted_in_spatial_space = true;
+            let skip = self.parking_target == ActiveParkingTarget::Disabled
+                || win.popped_out
+                || win.metadata.requires_2d_fallback
+                || self.parked_records.contains_key(&id);
+            (
+                win.hwnd,
+                win.metadata.title.clone(),
+                win.metadata.pixel_size,
+                skip,
+            )
+        };
+
+        if skip_parking {
+            return Ok(());
+        }
+
+        let record = snapshot_window_record(hwnd, &title).map_err(PlatformError::Internal)?;
+        let slot_idx = self.slot_counter;
+        self.slot_counter = self.slot_counter.saturating_add(1);
+
+        // Write-ahead persistence before relocating window so crashes never strand windows.
+        self.parked_records.insert(id, record);
+        self.flush_journal();
+
+        if let Err(err) = park_window_hwnd(hwnd, &self.parking_target, slot_idx, pixel_size) {
+            self.parked_records.remove(&id);
+            self.flush_journal();
+            return Err(PlatformError::Internal(err));
+        }
+
+        Ok(())
+    }
     fn build_metadata(info: &Win32WindowInfo, popped_out: bool) -> OsWindowMetadata {
         OsWindowMetadata {
             id: hwnd_to_surface_id(info.hwnd),
@@ -118,12 +205,19 @@ impl WindowsState {
             .copied()
             .filter(|id| !seen.contains_key(id))
             .collect();
+        let mut removed_parked = false;
         for id in closed_ids {
             self.windows.remove(&id);
+            if self.parked_records.remove(&id).is_some() {
+                removed_parked = true;
+            }
             if self.focused_id == Some(id) {
                 self.focused_id = None;
             }
             self.pending_events.push(OsWindowLifecycleEvent::Closed(id));
+        }
+        if removed_parked {
+            self.flush_journal();
         }
 
         // Insert new windows or emit title/size updates.
@@ -174,8 +268,25 @@ pub struct WindowsPlatform {
 }
 
 impl WindowsPlatform {
-    /// Creates a new `WindowsPlatform`, installs lifecycle hooks, and discovers open desktop windows.
+    /// Creates a new `WindowsPlatform`, recovers any orphaned windows from a prior crash,
+    /// installs recovery hooks, resolves display parking, and discovers open desktop windows.
     pub fn new(config: WindowsPlatformConfig) -> Result<Self, PlatformError> {
+        let journal_path = config
+            .journal_path
+            .clone()
+            .unwrap_or_else(default_journal_path);
+
+        let orphan_count = restore_all_from_journal(&journal_path);
+        if orphan_count > 0 {
+            println!(
+                "[spatial-platform-windows] Watchdog startup recovery restored {orphan_count} orphaned window(s)."
+            );
+        }
+        install_inprocess_recovery_hooks(journal_path.clone());
+
+        let monitors = enumerate_monitors();
+        let parking_target = resolve_parking_target(&monitors, config.parking_preference);
+
         let producer = SharedD3d11Producer::new(config.adapter_vendor_id, config.adapter_device_id)
             .map_err(PlatformError::Internal)?;
         let watcher = WinEventWatcher::install();
@@ -189,6 +300,10 @@ impl WindowsPlatform {
             focused_id: None,
             last_reconcile: Instant::now(),
             cursor_locked: false,
+            parking_target,
+            journal_path,
+            parked_records: BTreeMap::new(),
+            slot_counter: 0,
         };
         state.reconcile(true);
         if let Some(focused) = state.focused_id {
@@ -205,6 +320,30 @@ impl WindowsPlatform {
     /// Returns the number of currently tracked Win32 windows.
     pub fn window_count(&self) -> usize {
         self.state.lock().map(|g| g.0.windows.len()).unwrap_or(0)
+    }
+
+    /// Returns a human-readable description of the active display parking target (`P4-02`).
+    pub fn parking_summary(&self) -> String {
+        self.state
+            .lock()
+            .map(|g| g.0.parking_target.describe())
+            .unwrap_or_else(|_| "Unknown".to_string())
+    }
+
+    /// Returns the active atomic journal file path (`active_windows.json`).
+    pub fn journal_path(&self) -> PathBuf {
+        self.state
+            .lock()
+            .map(|g| g.0.journal_path.clone())
+            .unwrap_or_else(|_| default_journal_path())
+    }
+
+    /// Returns `true` if windows are actively parked to a Virtual Display or off-viewport target.
+    pub fn is_parking_active(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.0.parking_target != ActiveParkingTarget::Disabled)
+            .unwrap_or(false)
     }
 
     /// Blocks until the shared D3D11 fence reaches `value` (CPU fallback sync helper).
@@ -312,29 +451,25 @@ impl OsWindowController for WindowsPlatform {
             .state
             .lock()
             .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
-        let win = guard
-            .0
-            .windows
-            .get_mut(&id)
-            .ok_or(PlatformError::WindowNotFound(id))?;
-        win.hosted_in_spatial_space = true;
-        Ok(())
+        guard.0.host_window_internal(id)
     }
 
     fn request_pixel_resize(
         &mut self,
         id: WindowSurfaceId,
-        _width_px: u32,
-        _height_px: u32,
+        width_px: u32,
+        height_px: u32,
     ) -> Result<(), PlatformError> {
         let guard = self
             .state
             .lock()
             .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
-        if !guard.0.windows.contains_key(&id) {
-            return Err(PlatformError::WindowNotFound(id));
-        }
-        Ok(())
+        let win = guard
+            .0
+            .windows
+            .get(&id)
+            .ok_or(PlatformError::WindowNotFound(id))?;
+        resize_window_hwnd(win.hwnd, width_px, height_px).map_err(PlatformError::Internal)
     }
 
     fn activate_window_focus(&mut self, id: WindowSurfaceId) -> Result<(), PlatformError> {
@@ -345,8 +480,8 @@ impl OsWindowController for WindowsPlatform {
         if !guard.0.windows.contains_key(&id) {
             return Err(PlatformError::WindowNotFound(id));
         }
-        // In P4-01 (prior to P4-02 VDD parking), update spatial focus without calling
-        // SetForegroundWindow so native 2D windows do not cover the 3D viewport.
+        // In P4-02 (prior to P4-03 OS input forwarding), track focus inside the spatial
+        // compositor without calling SetForegroundWindow from background clicks.
         if guard.0.focused_id != Some(id) {
             guard.0.focused_id = Some(id);
             guard
@@ -366,21 +501,32 @@ impl OsWindowController for WindowsPlatform {
             .state
             .lock()
             .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
-        let win = guard
-            .0
-            .windows
-            .get_mut(&id)
-            .ok_or(PlatformError::WindowNotFound(id))?;
-        win.popped_out = popped_out;
-        win.metadata.requires_2d_fallback = popped_out;
-        if popped_out {
-            if let Some(stream) = win.stream.as_mut() {
-                stream.set_target_fps(0);
+        let state = &mut guard.0;
+        let updated = {
+            let win = state
+                .windows
+                .get_mut(&id)
+                .ok_or(PlatformError::WindowNotFound(id))?;
+            win.popped_out = popped_out;
+            win.metadata.requires_2d_fallback = popped_out;
+            if popped_out {
+                if let Some(stream) = win.stream.as_mut() {
+                    stream.set_target_fps(0);
+                }
             }
+            win.metadata.clone()
+        };
+
+        if popped_out {
+            if let Some(rec) = state.parked_records.remove(&id) {
+                restore_window_record(&rec, true);
+                state.flush_journal();
+            }
+        } else {
+            let _ = state.host_window_internal(id);
         }
-        let updated = win.metadata.clone();
-        guard
-            .0
+
+        state
             .pending_events
             .push(OsWindowLifecycleEvent::Updated(updated));
         Ok(())

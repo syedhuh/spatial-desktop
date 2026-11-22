@@ -1,6 +1,8 @@
 //! Spatial Desktop main application binary wiring camera, renderer, WM, input, and OS platform backends.
 
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,7 +15,10 @@ use spatial_core::{
 use spatial_input::{GestureConfig, InputDisambiguator, ModifiersState, PointerAction};
 use spatial_platform_mock::MockPlatform;
 #[cfg(windows)]
-use spatial_platform_windows::{WindowsPlatform, WindowsPlatformConfig};
+use spatial_platform_windows::{
+    default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
+    ParkingPreference, WindowsPlatform, WindowsPlatformConfig,
+};
 use spatial_renderer::{RenderPanelInput, SpatialRenderer};
 use spatial_wm::{DetailedPanelHit, LayoutPreset, PanelHitRegion, SpatialWindowManager};
 use winit::application::ApplicationHandler;
@@ -42,6 +47,14 @@ struct LaunchArgs {
     backend: GpuBackendPreference,
     max_windows: usize,
     title_filter: Option<String>,
+    #[cfg(windows)]
+    parking: ParkingPreference,
+    #[cfg(windows)]
+    recover_only: bool,
+    #[cfg(windows)]
+    watchdog_pid: Option<u32>,
+    #[cfg(windows)]
+    watchdog_journal: Option<PathBuf>,
 }
 
 impl Default for LaunchArgs {
@@ -51,6 +64,14 @@ impl Default for LaunchArgs {
             backend: GpuBackendPreference::VulkanPrimaryWithDx12Fallback,
             max_windows: 6,
             title_filter: None,
+            #[cfg(windows)]
+            parking: ParkingPreference::Auto,
+            #[cfg(windows)]
+            recover_only: false,
+            #[cfg(windows)]
+            watchdog_pid: None,
+            #[cfg(windows)]
+            watchdog_journal: None,
         }
     }
 }
@@ -82,6 +103,35 @@ impl LaunchArgs {
                 "--filter" | "--window" => {
                     if let Some(val) = it.next() {
                         cfg.title_filter = Some(val);
+                    }
+                }
+                #[cfg(windows)]
+                "--parking" => {
+                    if let Some(val) = it.next() {
+                        cfg.parking = match val.to_ascii_lowercase().as_str() {
+                            "vdd" | "virtual" => ParkingPreference::VirtualDisplayOnly,
+                            "offscreen" | "offviewport" => ParkingPreference::OffViewport,
+                            "none" | "off" | "disabled" => ParkingPreference::Disabled,
+                            _ => ParkingPreference::Auto,
+                        };
+                    }
+                }
+                #[cfg(windows)]
+                "--recover" => {
+                    cfg.recover_only = true;
+                }
+                #[cfg(windows)]
+                "--watchdog-pid" => {
+                    if let Some(val) = it.next() {
+                        if let Ok(pid) = val.parse::<u32>() {
+                            cfg.watchdog_pid = Some(pid);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                "--journal" => {
+                    if let Some(val) = it.next() {
+                        cfg.watchdog_journal = Some(PathBuf::from(val));
                     }
                 }
                 _ => {}
@@ -258,6 +308,32 @@ fn extract_native_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
+#[cfg(windows)]
+fn spawn_watchdog_if_active(platform: &WindowsPlatform) {
+    if !platform.is_parking_active() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Ok(exe) = std::env::current_exe() {
+        let pid = std::process::id().to_string();
+        let journal = platform.journal_path();
+        if let Err(err) = std::process::Command::new(exe)
+            .args([
+                "--watchdog-pid",
+                &pid,
+                "--journal",
+                &journal.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            eprintln!("[spatial-app] Warning: could not spawn recovery watchdog: {err}");
+        }
+    }
+}
+
 fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer) -> ActivePlatform {
     #[cfg(windows)]
     if !args.use_mock {
@@ -267,9 +343,14 @@ fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer
             exclude_hwnd: extract_native_hwnd(window),
             title_filter: args.title_filter.clone(),
             max_windows: args.max_windows,
+            parking_preference: args.parking,
+            journal_path: None,
         };
         match WindowsPlatform::new(cfg) {
-            Ok(win_platform) => return ActivePlatform::Windows(win_platform),
+            Ok(win_platform) => {
+                spawn_watchdog_if_active(&win_platform);
+                return ActivePlatform::Windows(win_platform);
+            }
             Err(err) => {
                 eprintln!("[spatial-app] WindowsPlatform init failed ({err}); falling back to MockPlatform");
             }
@@ -286,6 +367,22 @@ fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer
 
 fn main() {
     let args = LaunchArgs::from_env();
+
+    #[cfg(windows)]
+    {
+        if let Some(parent_pid) = args.watchdog_pid {
+            let journal = args.watchdog_journal.unwrap_or_else(default_journal_path);
+            let _ = run_watchdog_until_parent_exits(parent_pid, &journal);
+            return;
+        }
+        if args.recover_only {
+            let journal = args.watchdog_journal.unwrap_or_else(default_journal_path);
+            let count = restore_all_from_journal(&journal);
+            println!("[spatial-app] Recovered {count} window(s) from {}", journal.display());
+            return;
+        }
+    }
+
     let event_loop = EventLoop::new().expect("failed to create winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
 
@@ -356,7 +453,7 @@ impl AppRuntime {
 
         println!("========================================================================");
         println!(
-            "Spatial Desktop — {} Mode (P4-01 Zero-Copy WGC + Phase 1-2 Core)",
+            "Spatial Desktop — {} Mode (P4-02 VDD/Off-Viewport Hosting + Zero-Copy WGC)",
             platform.mode_badge()
         );
         println!(
@@ -364,8 +461,13 @@ impl AppRuntime {
             renderer.adapter_name(),
             renderer.active_backend()
         );
+        #[cfg(windows)]
+        if let ActivePlatform::Windows(ref win_p) = platform {
+            println!("  Parking      : {}", win_p.parking_summary());
+            println!("  Journal      : {}", win_p.journal_path().display());
+        }
         println!(
-            "  Windows      : {} window(s) tracked (CLI: --windows | --mock | --filter <text>)",
+            "  Windows      : {} window(s) (CLI: --windows | --mock | --parking auto|vdd|offscreen|none | --recover)",
             wm.windows().len()
         );
         for (i, w) in wm.windows().iter().enumerate() {
