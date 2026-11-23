@@ -1,5 +1,7 @@
 //! Coordinate-mapped Win32 native pointer and keyboard input routing (`P4-03`).
 
+use std::time::Duration;
+
 use spatial_core::{MouseButton, WindowSurfaceHit};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -8,15 +10,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_SHIFT,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, GetCursorPos, GetSystemMetrics, GetWindowRect, PostMessageW,
-    SetCursorPos, SetForegroundWindow, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_CHAR,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP,
+    ChildWindowFromPointEx, GetCursorPos, GetDesktopWindow, GetSystemMetrics, GetWindowRect,
+    PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, CWP_SKIPDISABLED,
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, HWND_TOP, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSCOMMAND, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use crate::parking::ActiveParkingTarget;
@@ -217,11 +221,108 @@ fn send_virtual_desktop_mouse_events(events: &[MOUSEINPUT]) -> Result<(), String
     Ok(())
 }
 
+/// Raises `top_hwnd` to the top of its monitor z-order without stealing OS foreground lock.
+#[inline]
+pub fn raise_window_to_top(top_hwnd: isize) {
+    if top_hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(top_hwnd),
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Filters out cursor coordinates that still lie on the Virtual Display Monitor so a
+/// rapid click/scroll return never saves and bounces back onto Monitor 2.
+#[inline]
+pub fn select_safe_return_cursor(
+    current: (i32, i32),
+    last_safe: Option<(i32, i32)>,
+    parking_target: &ActiveParkingTarget,
+) -> Option<(i32, i32)> {
+    if let ActiveParkingTarget::VirtualDisplay(mon) = parking_target {
+        if is_point_in_rect(current.0, current.1, mon.monitor_rect) {
+            return last_safe;
+        }
+    }
+    Some(current)
+}
+
+/// Opens the native Windows Start Menu over borderless fullscreen using `WM_SYSCOMMAND (SC_TASKLIST)`.
+/// Using `WM_SYSCOMMAND` avoids modifier-key collisions while `Ctrl + Alt` are physically held.
+pub fn open_windows_start_menu(spatial_hwnd: Option<isize>) {
+    const SC_TASKLIST: usize = 0xF130;
+    let target = spatial_hwnd
+        .filter(|&raw| raw != 0)
+        .map(HWND)
+        .unwrap_or_else(|| unsafe { GetDesktopWindow() });
+    unsafe {
+        let _ = PostMessageW(target, WM_SYSCOMMAND, WPARAM(SC_TASKLIST), LPARAM(0));
+    }
+}
+
+/// Ensures the OS mouse cursor returns to the primary monitor center if stranded on the Virtual Display.
+pub fn ensure_cursor_on_primary_monitor(parking_target: &ActiveParkingTarget) {
+    let ActiveParkingTarget::VirtualDisplay(mon) = parking_target else {
+        return;
+    };
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt).is_ok() }
+        && is_point_in_rect(pt.x, pt.y, mon.monitor_rect)
+    {
+        let cx = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(2) / 2;
+        let cy = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(2) / 2;
+        unsafe {
+            let _ = SetCursorPos(cx, cy);
+        }
+    }
+}
+
+/// Returns `true` when pointer travel exceeds click jitter tolerance (`> 5 px`), requiring drag interpolation.
+#[inline]
+pub fn is_vdd_drag(start: (i32, i32), end: (i32, i32)) -> bool {
+    (end.0 - start.0).abs() > 5 || (end.1 - start.1).abs() > 5
+}
+
+#[inline]
+fn move_mouse_input(x: i32, y: i32, vscreen: [i32; 4]) -> MOUSEINPUT {
+    let (nx, ny) = normalize_virtual_desktop_coords(x, y, vscreen);
+    MOUSEINPUT {
+        dx: nx,
+        dy: ny,
+        mouseData: 0,
+        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        time: 0,
+        dwExtraInfo: 0,
+    }
+}
+
+#[inline]
+fn button_mouse_input(dw_flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> MOUSEINPUT {
+    MOUSEINPUT {
+        dx: 0,
+        dy: 0,
+        mouseData: mouse_data,
+        dwFlags: dw_flags,
+        time: 0,
+        dwExtraInfo: 0,
+    }
+}
+
 /// Gives OS keyboard focus to `top_hwnd` when `allow_os_foreground` is `true` (window is safely parked).
 pub fn focus_target_window(top_hwnd: isize, allow_os_foreground: bool) -> bool {
     if !allow_os_foreground || top_hwnd == 0 {
         return false;
     }
+    raise_window_to_top(top_hwnd);
     unsafe { SetForegroundWindow(HWND(top_hwnd)).as_bool() }
 }
 
@@ -260,12 +361,23 @@ pub fn forward_fallback_key(
     }
 }
 
+struct PendingVddPress {
+    top_hwnd: isize,
+    button: MouseButton,
+    start_sx: i32,
+    start_sy: i32,
+    last_sx: i32,
+    last_sy: i32,
+}
+
 /// Stateful hybrid Win32 input forwarder supporting both Virtual Display (`SendInput`)
 /// and Off-Viewport (`ChildWindowFromPointEx` + `PostMessageW`).
 pub struct NativeInputRouter {
     preference: InputRoutingPreference,
     button_mask: usize,
     last_hover: Option<(isize, i32, i32)>,
+    pending_vdd_press: Option<PendingVddPress>,
+    last_safe_cursor: Option<(i32, i32)>,
 }
 
 impl NativeInputRouter {
@@ -274,11 +386,30 @@ impl NativeInputRouter {
             preference,
             button_mask: 0,
             last_hover: None,
+            pending_vdd_press: None,
+            last_safe_cursor: None,
         }
     }
 
     pub fn preference(&self) -> InputRoutingPreference {
         self.preference
+    }
+
+    fn capture_safe_return_cursor(
+        &mut self,
+        parking_target: &ActiveParkingTarget,
+    ) -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            let cur = (pt.x, pt.y);
+            let safe = select_safe_return_cursor(cur, self.last_safe_cursor, parking_target);
+            if safe == Some(cur) {
+                self.last_safe_cursor = Some(cur);
+            }
+            safe
+        } else {
+            self.last_safe_cursor
+        }
     }
 
     /// Routes 3D panel hover/drag motion into the hosted Win32 window.
@@ -292,26 +423,14 @@ impl NativeInputRouter {
         let (sx, sy) = map_uv_to_screen_coords(bounds, hit.u, hit.v);
         let vscreen = query_virtual_screen_rect();
 
-        if self.button_mask != 0 && should_use_send_input(self.preference, parking_target, sx, sy, vscreen)
-        {
-            let mut saved = POINT::default();
-            let has_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
-            let (nx, ny) = normalize_virtual_desktop_coords(sx, sy, vscreen);
-            let mi = MOUSEINPUT {
-                dx: nx,
-                dy: ny,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                time: 0,
-                dwExtraInfo: 0,
-            };
-            let res = send_virtual_desktop_mouse_events(&[mi]);
-            if has_saved {
-                unsafe {
-                    let _ = SetCursorPos(saved.x, saved.y);
+        if should_use_send_input(self.preference, parking_target, sx, sy, vscreen) {
+            if let Some(ref mut pending) = self.pending_vdd_press {
+                if pending.top_hwnd == top_hwnd {
+                    pending.last_sx = sx;
+                    pending.last_sy = sy;
+                    return Ok(());
                 }
             }
-            return res;
         }
 
         let (child, cx, cy) = resolve_target_child_hwnd(HWND(top_hwnd), sx, sy);
@@ -346,47 +465,63 @@ impl NativeInputRouter {
         let vscreen = query_virtual_screen_rect();
 
         if should_use_send_input(self.preference, parking_target, sx, sy, vscreen) {
-            let mut saved = POINT::default();
-            let has_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
-            let (nx, ny) = normalize_virtual_desktop_coords(sx, sy, vscreen);
-            let (btn_flag, mouse_data) = match (button, pressed) {
-                (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-                (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
-                (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-                (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
-                (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-                (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-                (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, XBUTTON1_VAL as u32),
-                (MouseButton::Back, false) => (MOUSEEVENTF_XUP, XBUTTON1_VAL as u32),
-                (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, XBUTTON2_VAL as u32),
-                (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2_VAL as u32),
+            raise_window_to_top(top_hwnd);
+
+            // Physical button presses on Monitor 1 leave VK_LBUTTON/RBUTTON already down (1) while
+            // pressed, which causes win32k to drop synthetic DOWN events until hardware release (0).
+            if pressed {
+                let _ = self.capture_safe_return_cursor(parking_target);
+                self.pending_vdd_press = Some(PendingVddPress {
+                    top_hwnd,
+                    button,
+                    start_sx: sx,
+                    start_sy: sy,
+                    last_sx: sx,
+                    last_sy: sy,
+                });
+                return Ok(());
+            }
+
+            let (start_sx, start_sy, end_sx, end_sy) = match self.pending_vdd_press.take() {
+                Some(p) if p.top_hwnd == top_hwnd && p.button == button => {
+                    (p.start_sx, p.start_sy, sx, sy)
+                }
+                _ => (sx, sy, sx, sy),
             };
 
-            let events = [
-                MOUSEINPUT {
-                    dx: nx,
-                    dy: ny,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-                MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: mouse_data,
-                    dwFlags: btn_flag,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            ];
-            let res = send_virtual_desktop_mouse_events(&events);
-            if has_saved {
-                unsafe {
-                    let _ = SetCursorPos(saved.x, saved.y);
-                }
+            let (down_flag, up_flag, mouse_data) = match button {
+                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1_VAL as u32),
+                MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2_VAL as u32),
+            };
+
+            let return_pt = self.capture_safe_return_cursor(parking_target);
+            // Move into hover position slightly before pressing DOWN so Chromium/CEF apps
+            // (e.g. Spotify) register pointer hover on the newly raised Monitor 2 window first.
+            send_virtual_desktop_mouse_events(&[move_mouse_input(start_sx, start_sy, vscreen)])?;
+            std::thread::sleep(Duration::from_millis(6));
+
+            send_virtual_desktop_mouse_events(&[button_mouse_input(down_flag, mouse_data)])?;
+            std::thread::sleep(Duration::from_millis(12));
+
+            if is_vdd_drag((start_sx, start_sy), (end_sx, end_sy)) {
+                let mid_x = (start_sx + end_sx) / 2;
+                let mid_y = (start_sy + end_sy) / 2;
+                let _ = send_virtual_desktop_mouse_events(&[move_mouse_input(mid_x, mid_y, vscreen)]);
+                std::thread::sleep(Duration::from_millis(4));
             }
-            return res;
+            let _ = send_virtual_desktop_mouse_events(&[
+                move_mouse_input(end_sx, end_sy, vscreen),
+                button_mouse_input(up_flag, mouse_data),
+            ]);
+            std::thread::sleep(Duration::from_millis(6));
+
+            if let Some((rx, ry)) = return_pt {
+                let _ = send_virtual_desktop_mouse_events(&[move_mouse_input(rx, ry, vscreen)]);
+            }
+            return Ok(());
         }
 
         let (child, cx, cy) = resolve_target_child_hwnd(HWND(top_hwnd), sx, sy);
@@ -431,45 +566,19 @@ impl NativeInputRouter {
         }
 
         if should_use_send_input(self.preference, parking_target, sx, sy, vscreen) {
-            let mut saved = POINT::default();
-            let has_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
-            let (nx, ny) = normalize_virtual_desktop_coords(sx, sy, vscreen);
-
-            let mut events = vec![MOUSEINPUT {
-                dx: nx,
-                dy: ny,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                time: 0,
-                dwExtraInfo: 0,
-            }];
+            raise_window_to_top(top_hwnd);
+            let return_pt = self.capture_safe_return_cursor(parking_target);
+            let mut events = vec![move_mouse_input(sx, sy, vscreen)];
             if dy_ticks != 0 {
-                events.push(MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: dy_ticks as u32,
-                    dwFlags: MOUSEEVENTF_WHEEL,
-                    time: 0,
-                    dwExtraInfo: 0,
-                });
+                events.push(button_mouse_input(MOUSEEVENTF_WHEEL, dy_ticks as u32));
             }
             if dx_ticks != 0 {
-                events.push(MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: dx_ticks as u32,
-                    dwFlags: MOUSEEVENTF_HWHEEL,
-                    time: 0,
-                    dwExtraInfo: 0,
-                });
+                events.push(button_mouse_input(MOUSEEVENTF_HWHEEL, dx_ticks as u32));
             }
-            let res = send_virtual_desktop_mouse_events(&events);
-            if has_saved {
-                unsafe {
-                    let _ = SetCursorPos(saved.x, saved.y);
-                }
+            if let Some((rx, ry)) = return_pt {
+                events.push(move_mouse_input(rx, ry, vscreen));
             }
-            return res;
+            return send_virtual_desktop_mouse_events(&events);
         }
 
         let (child, _, _) = resolve_target_child_hwnd(HWND(top_hwnd), sx, sy);
@@ -574,5 +683,35 @@ mod tests {
             540,
             [0, 0, 1920, 1080]
         ));
+    }
+
+    #[test]
+    fn safe_return_cursor_filters_vdd_coordinates_and_preserves_last_primary() {
+        let vdd = ActiveParkingTarget::VirtualDisplay(MonitorInfo {
+            device_name: r"\\.\DISPLAY21".into(),
+            monitor_rect: [1920, -1080, 3840, 0],
+            work_rect: [1920, -1080, 3840, -48],
+            is_primary: false,
+        });
+
+        // Cursor on primary monitor -> keep live coordinate.
+        assert_eq!(
+            select_safe_return_cursor((900, 500), Some((100, 100)), &vdd),
+            Some((900, 500))
+        );
+        // Cursor transiently on VDD -> fall back to last_safe instead of bouncing back to VDD.
+        assert_eq!(
+            select_safe_return_cursor((2400, -500), Some((900, 500)), &vdd),
+            Some((900, 500))
+        );
+        // Cursor on VDD with no prior primary sample -> None.
+        assert_eq!(select_safe_return_cursor((2400, -500), None, &vdd), None);
+    }
+
+    #[test]
+    fn vdd_drag_threshold_distinguishes_click_from_drag() {
+        assert!(!is_vdd_drag((100, 100), (103, 98)));
+        assert!(is_vdd_drag((100, 100), (112, 100)));
+        assert!(is_vdd_drag((100, 100), (100, 90)));
     }
 }

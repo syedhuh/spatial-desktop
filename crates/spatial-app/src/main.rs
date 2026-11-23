@@ -16,7 +16,8 @@ use spatial_input::{GestureConfig, InputDisambiguator, ModifiersState, PointerAc
 use spatial_platform_mock::MockPlatform;
 #[cfg(windows)]
 use spatial_platform_windows::{
-    default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
+    default_journal_path, disable_virtual_display, enable_virtual_display,
+    open_windows_start_menu, restore_all_from_journal, run_watchdog_until_parent_exits,
     GlobalHotkey, GlobalHotkeyPoller, InputRoutingPreference, ParkingPreference, WindowsPlatform,
     WindowsPlatformConfig,
 };
@@ -29,7 +30,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState as WinitModifiers, PhysicalKey};
 #[cfg(windows)]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 /// Orbit camera mouse sensitivity in radians per pixel.
 const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0028;
@@ -49,6 +50,7 @@ const FOV_STEP_PER_SCROLL_DEG: f32 = 5.0;
 #[derive(Debug, Clone)]
 struct LaunchArgs {
     use_mock: bool,
+    fullscreen: bool,
     backend: GpuBackendPreference,
     max_windows: usize,
     title_filter: Option<String>,
@@ -57,17 +59,23 @@ struct LaunchArgs {
     #[cfg(windows)]
     input_mode: InputRoutingPreference,
     #[cfg(windows)]
+    auto_vdd: bool,
+    #[cfg(windows)]
     recover_only: bool,
     #[cfg(windows)]
     watchdog_pid: Option<u32>,
     #[cfg(windows)]
     watchdog_journal: Option<PathBuf>,
+    #[cfg(windows)]
+    watchdog_vdd_id: Option<String>,
 }
 
 impl Default for LaunchArgs {
     fn default() -> Self {
+        let use_mock = cfg!(not(windows));
         Self {
-            use_mock: cfg!(not(windows)),
+            use_mock,
+            fullscreen: !use_mock,
             backend: GpuBackendPreference::VulkanPrimaryWithDx12Fallback,
             max_windows: 6,
             title_filter: None,
@@ -76,11 +84,15 @@ impl Default for LaunchArgs {
             #[cfg(windows)]
             input_mode: InputRoutingPreference::Auto,
             #[cfg(windows)]
+            auto_vdd: false,
+            #[cfg(windows)]
             recover_only: false,
             #[cfg(windows)]
             watchdog_pid: None,
             #[cfg(windows)]
             watchdog_journal: None,
+            #[cfg(windows)]
+            watchdog_vdd_id: None,
         }
     }
 }
@@ -88,11 +100,14 @@ impl Default for LaunchArgs {
 impl LaunchArgs {
     fn from_env() -> Self {
         let mut cfg = Self::default();
+        let mut explicit_fullscreen: Option<bool> = None;
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--mock" => cfg.use_mock = true,
                 "--windows" => cfg.use_mock = false,
+                "--windowed" => explicit_fullscreen = Some(false),
+                "--fullscreen" => explicit_fullscreen = Some(true),
                 "--backend" => {
                     if let Some(val) = it.next() {
                         cfg.backend = match val.to_ascii_lowercase().as_str() {
@@ -136,6 +151,10 @@ impl LaunchArgs {
                     }
                 }
                 #[cfg(windows)]
+                "--auto-vdd" => {
+                    cfg.auto_vdd = true;
+                }
+                #[cfg(windows)]
                 "--recover" => {
                     cfg.recover_only = true;
                 }
@@ -153,9 +172,16 @@ impl LaunchArgs {
                         cfg.watchdog_journal = Some(PathBuf::from(val));
                     }
                 }
+                #[cfg(windows)]
+                "--watchdog-vdd-id" => {
+                    if let Some(val) = it.next() {
+                        cfg.watchdog_vdd_id = Some(val);
+                    }
+                }
                 _ => {}
             }
         }
+        cfg.fullscreen = explicit_fullscreen.unwrap_or(!cfg.use_mock);
         cfg
     }
 }
@@ -355,8 +381,8 @@ fn extract_native_hwnd(window: &Window) -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn spawn_watchdog_if_active(platform: &WindowsPlatform) {
-    if !platform.is_parking_active() {
+fn spawn_watchdog_if_active(platform: &WindowsPlatform, auto_vdd_id: Option<&str>) {
+    if !platform.is_parking_active() && auto_vdd_id.is_none() {
         return;
     }
     use std::os::windows::process::CommandExt;
@@ -364,14 +390,19 @@ fn spawn_watchdog_if_active(platform: &WindowsPlatform) {
 
     if let Ok(exe) = std::env::current_exe() {
         let pid = std::process::id().to_string();
-        let journal = platform.journal_path();
+        let journal = platform.journal_path().to_string_lossy().into_owned();
+        let mut cmd_args = vec![
+            "--watchdog-pid".to_string(),
+            pid,
+            "--journal".to_string(),
+            journal,
+        ];
+        if let Some(vdd_id) = auto_vdd_id {
+            cmd_args.push("--watchdog-vdd-id".to_string());
+            cmd_args.push(vdd_id.to_string());
+        }
         if let Err(err) = std::process::Command::new(exe)
-            .args([
-                "--watchdog-pid",
-                &pid,
-                "--journal",
-                &journal.to_string_lossy(),
-            ])
+            .args(&cmd_args)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
         {
@@ -380,7 +411,12 @@ fn spawn_watchdog_if_active(platform: &WindowsPlatform) {
     }
 }
 
-fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer) -> ActivePlatform {
+fn build_platform(
+    args: &LaunchArgs,
+    window: &Window,
+    renderer: &SpatialRenderer,
+    #[cfg(windows)] auto_vdd_id: Option<&str>,
+) -> ActivePlatform {
     #[cfg(windows)]
     if !args.use_mock {
         let cfg = WindowsPlatformConfig {
@@ -395,7 +431,7 @@ fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer
         };
         match WindowsPlatform::new(cfg) {
             Ok(win_platform) => {
-                spawn_watchdog_if_active(&win_platform);
+                spawn_watchdog_if_active(&win_platform, auto_vdd_id);
                 return ActivePlatform::Windows(win_platform);
             }
             Err(err) => {
@@ -420,6 +456,9 @@ fn main() {
         if let Some(parent_pid) = args.watchdog_pid {
             let journal = args.watchdog_journal.unwrap_or_else(default_journal_path);
             let _ = run_watchdog_until_parent_exits(parent_pid, &journal);
+            if let Some(ref vdd_id) = args.watchdog_vdd_id {
+                let _ = disable_virtual_display(vdd_id);
+            }
             return;
         }
         if args.recover_only {
@@ -430,12 +469,30 @@ fn main() {
         }
     }
 
+    #[cfg(windows)]
+    let auto_enabled_vdd = if args.auto_vdd && !args.use_mock {
+        match enable_virtual_display() {
+            Ok(id) => {
+                println!("[VDD] Auto-enabled Virtual Display Driver ({id})");
+                Some(id)
+            }
+            Err(err) => {
+                eprintln!("[VDD] Warning: auto-enable failed ({err}); continuing without --auto-vdd");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let event_loop = EventLoop::new().expect("failed to create winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = SpatialDesktopApp {
         args,
         runtime: None,
+        #[cfg(windows)]
+        auto_enabled_vdd,
     };
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("[spatial-app] event loop error: {err}");
@@ -471,13 +528,23 @@ struct AppRuntime {
 }
 
 impl AppRuntime {
-    fn new(window: Arc<Window>, args: &LaunchArgs) -> Self {
+    fn new(
+        window: Arc<Window>,
+        args: &LaunchArgs,
+        #[cfg(windows)] auto_vdd_id: Option<&str>,
+    ) -> Self {
         let renderer = SpatialRenderer::new(&window, args.backend)
             .expect("failed to initialize wgpu SpatialRenderer");
 
         let camera = OrbitCamera::new();
         let mut wm = SpatialWindowManager::new();
-        let mut platform = build_platform(args, &window, &renderer);
+        let mut platform = build_platform(
+            args,
+            &window,
+            &renderer,
+            #[cfg(windows)]
+            auto_vdd_id,
+        );
 
         for ev in platform.poll_window_events() {
             wm.apply_lifecycle_event(ev);
@@ -521,24 +588,30 @@ impl AppRuntime {
             println!("  Journal      : {}", win_p.journal_path().display());
         }
         println!(
-            "  Windows      : {} window(s) (CLI: --windows | --mock | --parking auto|vdd|offscreen|none | --input-mode auto|post|sendinput)",
+            "  Windows      : {} window(s) (CLI: --windows | --mock | --windowed | --auto-vdd | --parking auto|vdd|offscreen|none)",
             wm.windows().len()
         );
         for (i, w) in wm.windows().iter().enumerate() {
+            let badge = if w.metadata.requires_2d_fallback {
+                " [PROTECTED/2D]"
+            } else {
+                ""
+            };
             println!(
-                "    [{}] '{}' ({}x{}, {})",
+                "    [{}] '{}' ({}x{}, {}){}",
                 i + 1,
                 w.metadata.title,
                 w.metadata.pixel_size[0],
                 w.metadata.pixel_size[1],
-                w.metadata.app_identifier
+                w.metadata.app_identifier,
+                badge
             );
         }
         println!("Controls:");
         println!("  [Right-Drag]           : Orbit camera (inverted by default; toggle with [Ctrl+Alt+I])");
         println!("  [Right-Click]          : Route right-click to live window (or quick menu on empty space)");
-        println!("  [Left-Click]           : Focus/click window client | Drag top bar | Click [X]");
-        println!("  [Shift + Drag Top Bar] : Rotate / tilt window yaw & pitch smoothly");
+        println!("  [Left-Click]           : Full live app interaction (including tabs & close buttons)");
+        println!("  [Alt + Left-Drag]      : Move window in 3D | [Alt + Shift + Left-Drag] : Rotate window");
         println!("  [Scroll]               : Window scroll | Alt Depth | Ctrl Curve | RMB/Ctrl+Shift FOV");
         println!("  [Ctrl+Alt+1 / 2 / 3]   : Rectilinear (68d) / Balanced (110d) / Wide Cockpit (150d)");
         println!("  [Ctrl+Alt+P / Q / E]   : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D Studio");
@@ -546,9 +619,10 @@ impl AppRuntime {
         println!("  [Ctrl+Alt+[ / ]]       : Cycle focused window backward / forward");
         println!("  [Ctrl+Alt+C / S / M]   : Toggle CAS / Curvature (1.0 vs 0.6) / Auto-Return mode");
         println!("  [Ctrl+Alt+N / Shift+N] : Pop out focused window to 2D / Restore popped window to 3D");
+        println!("  [Ctrl+Alt+F / W]       : Toggle Borderless Fullscreen | Open Windows Start Menu");
         println!("  [Ctrl+Alt+I / R]       : Toggle Invert Right-Drag / Recenter camera ([Ctrl+Alt+Space])");
         println!("  [Ctrl+Alt+- / +]       : Adjust FOV ([Ctrl+Alt+F11] fallback key mode)");
-        println!("  [Ctrl+Alt+Esc / F12]   : Clean Exit (global — works even while focused on an app)");
+        println!("  [Ctrl+Alt+Esc / F12]   : Clean Exit (restores windows + auto-vdd if enabled)");
         println!("========================================================================");
 
         #[cfg(windows)]
@@ -693,7 +767,9 @@ impl AppRuntime {
                             let hfov = self.camera.projection_params(aspect).hfov_rad;
                             let win_id = hit.surface_hit.window_id;
 
-                            if hit.region == PanelHitRegion::CloseButton {
+                            if hit.region == PanelHitRegion::CloseButton
+                                && !self.platform.is_windows_live()
+                            {
                                 self.wm.close_window(win_id);
                                 let _ = self.platform.stop_capture(win_id);
                                 self.renderer.remove_window_texture(win_id);
@@ -796,6 +872,8 @@ impl AppRuntime {
             for ev in events {
                 let code = match ev.hotkey {
                     GlobalHotkey::Exit => KeyCode::Escape,
+                    GlobalHotkey::ToggleFullscreen => KeyCode::KeyF,
+                    GlobalHotkey::OpenStartMenu => KeyCode::KeyW,
                     GlobalHotkey::ToggleFallbackKeyboard => KeyCode::F11,
                     GlobalHotkey::PresetRectilinear => KeyCode::Digit1,
                     GlobalHotkey::PresetBalancedPanini => KeyCode::Digit2,
@@ -865,6 +943,21 @@ impl AppRuntime {
             KeyCode::Escape | KeyCode::F12 => {
                 println!("[App] Clean exit requested — shutting down and restoring hosted windows...");
                 event_loop.exit();
+            }
+            KeyCode::KeyF => {
+                if self.window.fullscreen().is_some() {
+                    self.window.set_fullscreen(None);
+                    println!("[Window] Mode -> Windowed");
+                } else {
+                    self.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    println!("[Window] Mode -> Borderless Fullscreen");
+                }
+            }
+            #[cfg(windows)]
+            KeyCode::KeyW => {
+                open_windows_start_menu(self.own_hwnd);
+                println!("[Shell] Opened Windows Start Menu");
             }
             #[cfg(windows)]
             KeyCode::F11 => {
@@ -1185,6 +1278,8 @@ impl AppRuntime {
 struct SpatialDesktopApp {
     args: LaunchArgs,
     runtime: Option<AppRuntime>,
+    #[cfg(windows)]
+    auto_enabled_vdd: Option<String>,
 }
 
 #[cfg(windows)]
@@ -1250,15 +1345,23 @@ impl ApplicationHandler for SpatialDesktopApp {
         if self.runtime.is_some() {
             return;
         }
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title("Spatial Desktop — Initializing...")
             .with_inner_size(LogicalSize::new(1600.0, 960.0));
+        if self.args.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("failed to create main window"),
         );
-        self.runtime = Some(AppRuntime::new(window, &self.args));
+        self.runtime = Some(AppRuntime::new(
+            window,
+            &self.args,
+            #[cfg(windows)]
+            self.auto_enabled_vdd.as_deref(),
+        ));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1294,9 +1397,13 @@ impl ApplicationHandler for SpatialDesktopApp {
                     WinitMouseButton::Right => rt.input.on_right_button(pressed, pos),
                     WinitMouseButton::Left => {
                         rt.refresh_hover();
-                        let can_grab = rt
-                            .current_hover
-                            .is_some_and(|h| h.region == PanelHitRegion::GrabBar);
+                        let mods = rt.input.modifiers();
+                        let can_grab = if rt.platform.is_windows_live() {
+                            rt.current_hover.is_some() && mods.alt
+                        } else {
+                            rt.current_hover
+                                .is_some_and(|h| h.region == PanelHitRegion::GrabBar || mods.alt)
+                        };
                         rt.input.on_left_button(pressed, can_grab, pos)
                     }
                     WinitMouseButton::Middle => {
@@ -1372,11 +1479,23 @@ impl ApplicationHandler for SpatialDesktopApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(rt) = self.runtime.take() {
             let AppRuntime {
-                renderer, platform, ..
+                window,
+                renderer,
+                platform,
+                ..
             } = rt;
+            window.set_cursor_visible(true);
             // Release all imported Vulkan/DX12 shared resources before WGC drops NT handles.
             renderer.shutdown();
             drop(platform);
+        }
+        #[cfg(windows)]
+        if let Some(vdd_id) = self.auto_enabled_vdd.take() {
+            if let Err(err) = disable_virtual_display(&vdd_id) {
+                eprintln!("[VDD] Warning: could not auto-disable Virtual Display ({err})");
+            } else {
+                println!("[VDD] Auto-disabled Virtual Display Driver ({vdd_id})");
+            }
         }
     }
 }

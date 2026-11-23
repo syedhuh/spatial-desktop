@@ -15,6 +15,8 @@ pub mod parking;
 #[cfg(windows)]
 pub mod platform;
 #[cfg(windows)]
+pub mod vdd;
+#[cfg(windows)]
 pub mod window_enum;
 
 pub use spatial_core::{
@@ -24,7 +26,7 @@ pub use spatial_core::{
 #[cfg(windows)]
 pub use hotkeys::{GlobalHotkey, GlobalHotkeyEvent, GlobalHotkeyPoller, GlobalModifiers};
 #[cfg(windows)]
-pub use input::InputRoutingPreference;
+pub use input::{open_windows_start_menu, InputRoutingPreference};
 #[cfg(windows)]
 pub use journal::{
     default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
@@ -36,5 +38,7 @@ pub use parking::{
 };
 #[cfg(windows)]
 pub use platform::{hwnd_to_surface_id, surface_id_to_hwnd, WindowsPlatform, WindowsPlatformConfig};
+#[cfg(windows)]
+pub use vdd::{disable_virtual_display, enable_virtual_display};
 #[cfg(windows)]
 pub use window_enum::{enumerate_capturable_windows, Win32WindowInfo};

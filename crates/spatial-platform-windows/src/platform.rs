@@ -14,16 +14,16 @@ use spatial_core::{
 use crate::capture::{SharedD3d11Producer, WindowWgcStream};
 use crate::hooks::WinEventWatcher;
 use crate::input::{
-    focus_target_window, forward_fallback_key as send_fallback_key, InputRoutingPreference,
-    NativeInputRouter,
+    ensure_cursor_on_primary_monitor, focus_target_window,
+    forward_fallback_key as send_fallback_key, InputRoutingPreference, NativeInputRouter,
 };
 use crate::journal::{
     default_journal_path, install_inprocess_recovery_hooks, restore_all_from_journal,
     restore_window_record, write_journal_atomic, ParkedWindowRecord,
 };
 use crate::parking::{
-    enumerate_monitors, park_window_hwnd, resize_window_hwnd, resolve_parking_target,
-    snapshot_window_record, ActiveParkingTarget, ParkingPreference,
+    enumerate_monitors, park_window_hwnd, primary_work_rect, resize_window_hwnd,
+    resolve_parking_target, snapshot_window_record, ActiveParkingTarget, ParkingPreference,
 };
 use crate::window_enum::{enumerate_capturable_windows, Win32WindowInfo};
 
@@ -99,6 +99,7 @@ struct WindowsState {
     last_reconcile: Instant,
     cursor_locked: bool,
     parking_target: ActiveParkingTarget,
+    primary_work_rect: [i32; 4],
     input_router: NativeInputRouter,
     journal_path: PathBuf,
     parked_records: BTreeMap<WindowSurfaceId, ParkedWindowRecord>,
@@ -108,6 +109,7 @@ struct WindowsState {
 impl Drop for WindowsState {
     fn drop(&mut self) {
         self.restore_all_hosted_windows();
+        ensure_cursor_on_primary_monitor(&self.parking_target);
     }
 }
 
@@ -158,7 +160,13 @@ impl WindowsState {
             return Ok(());
         }
 
-        let record = snapshot_window_record(hwnd, &title).map_err(PlatformError::Internal)?;
+        let record = snapshot_window_record(
+            hwnd,
+            &title,
+            &self.parking_target,
+            self.primary_work_rect,
+        )
+        .map_err(PlatformError::Internal)?;
         let slot_idx = self.slot_counter;
         self.slot_counter = self.slot_counter.saturating_add(1);
 
@@ -167,6 +175,7 @@ impl WindowsState {
         self.flush_journal();
 
         if let Err(err) = park_window_hwnd(hwnd, &self.parking_target, slot_idx, pixel_size) {
+            eprintln!("[spatial-platform-windows] Warning: failed to park '{title}': {err}");
             self.parked_records.remove(&id);
             self.flush_journal();
             return Err(PlatformError::Internal(err));
@@ -216,7 +225,8 @@ impl WindowsState {
         let mut removed_parked = false;
         for id in closed_ids {
             self.windows.remove(&id);
-            if self.parked_records.remove(&id).is_some() {
+            if let Some(rec) = self.parked_records.remove(&id) {
+                let _ = restore_window_record(&rec, false);
                 removed_parked = true;
             }
             if self.focused_id == Some(id) {
@@ -293,6 +303,7 @@ impl WindowsPlatform {
         install_inprocess_recovery_hooks(journal_path.clone());
 
         let monitors = enumerate_monitors();
+        let primary_work = primary_work_rect(&monitors);
         let parking_target = resolve_parking_target(&monitors, config.parking_preference);
         let input_router = NativeInputRouter::new(config.input_preference);
 
@@ -310,6 +321,7 @@ impl WindowsPlatform {
             last_reconcile: Instant::now(),
             cursor_locked: false,
             parking_target,
+            primary_work_rect: primary_work,
             input_router,
             journal_path,
             parked_records: BTreeMap::new(),

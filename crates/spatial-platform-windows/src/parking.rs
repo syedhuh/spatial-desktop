@@ -171,19 +171,65 @@ fn resolve_off_viewport(monitors: &[MonitorInfo]) -> ActiveParkingTarget {
     }
 }
 
+/// Returns the primary monitor's work-area rect `[left, top, right, bottom]`, defaulting to `[0, 0, 1920, 1040]`.
+pub fn primary_work_rect(monitors: &[MonitorInfo]) -> [i32; 4] {
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .map(|m| m.work_rect)
+        .unwrap_or([0, 0, 1920, 1040])
+}
+
+/// Ensures a window restore rect is safely located on the primary work area if it was previously
+/// stranded on a Virtual Display monitor (so closing Spatial Desktop always brings it back).
+pub fn sanitize_restore_rect(
+    rect: [i32; 4],
+    parking_target: &ActiveParkingTarget,
+    primary_work: [i32; 4],
+) -> [i32; 4] {
+    let w = (rect[2] - rect[0]).max(160);
+    let h = (rect[3] - rect[1]).max(100);
+    let [pl, pt, pr, pb] = primary_work;
+    let pw = (pr - pl).max(320);
+    let ph = (pb - pt).max(240);
+
+    if let ActiveParkingTarget::VirtualDisplay(mon) = parking_target {
+        let [ml, mt, mr, mb] = mon.monitor_rect;
+        if rect[0] >= ml && rect[0] < mr && rect[1] >= mt && rect[1] < mb {
+            let safe_w = w.min((pw - 80).max(320));
+            let safe_h = h.min((ph - 80).max(240));
+            let left = pl + 60;
+            let top = pt + 50;
+            return [left, top, left + safe_w, top + safe_h];
+        }
+    }
+    [rect[0], rect[1], rect[0] + w, rect[1] + h]
+}
+
 /// Captures a window's current screen geometry and maximized flag before relocating it.
-pub fn snapshot_window_record(hwnd: isize, title: &str) -> Result<ParkedWindowRecord, String> {
+pub fn snapshot_window_record(
+    hwnd: isize,
+    title: &str,
+    parking_target: &ActiveParkingTarget,
+    primary_work: [i32; 4],
+) -> Result<ParkedWindowRecord, String> {
     let h = HWND(hwnd);
     let mut rect = RECT::default();
     unsafe { GetWindowRect(h, &mut rect) }
         .map_err(|e| format!("GetWindowRect(HWND={hwnd}): {e}"))?;
     let was_maximized = unsafe { IsZoomed(h).as_bool() };
+    let sanitized = sanitize_restore_rect(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        parking_target,
+        primary_work,
+    );
     Ok(ParkedWindowRecord {
         hwnd,
-        orig_left: rect.left,
-        orig_top: rect.top,
-        orig_width: (rect.right - rect.left).max(160),
-        orig_height: (rect.bottom - rect.top).max(100),
+        orig_left: sanitized[0],
+        orig_top: sanitized[1],
+        orig_width: (sanitized[2] - sanitized[0]).max(160),
+        orig_height: (sanitized[3] - sanitized[1]).max(100),
         was_maximized,
         title: title.to_string(),
     })
@@ -324,5 +370,21 @@ mod tests {
             compute_parked_origin(&ActiveParkingTarget::Disabled, 0, 1280, 720),
             None
         );
+    }
+
+    #[test]
+    fn sanitize_restore_origin_pulls_stranded_vdd_window_to_primary() {
+        let vdd = ActiveParkingTarget::VirtualDisplay(mon(r"\\.\DISPLAY2", 1920, 3840, false));
+        let primary_work = [0, 0, 1920, 1032];
+
+        // Window stranded on Virtual Display -> pulled cleanly inside primary work area.
+        let rescued = sanitize_restore_rect([1920, 0, 3200, 720], &vdd, primary_work);
+        assert!(rescued[0] >= 0 && rescued[0] < 1920);
+        assert!(rescued[1] >= 0 && rescued[1] < 1032);
+        assert_eq!(rescued[2] - rescued[0], 1280);
+
+        // Window already on Primary -> preserves original coordinates.
+        let preserved = sanitize_restore_rect([120, 80, 1120, 780], &vdd, primary_work);
+        assert_eq!(preserved, [120, 80, 1120, 780]);
     }
 }

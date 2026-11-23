@@ -102,6 +102,25 @@ pub fn restore_window_record(rec: &ParkedWindowRecord, bring_to_front: bool) -> 
         }
     }
 
+    // For previously maximized windows, restore the normal frame strictly inside the primary
+    // monitor bounds (avoiding `-8, -8` border overlap) before re-maximizing so DWM/Win32
+    // unequivocally places the maximized window back on Monitor 1.
+    let (target_left, target_top, target_w, target_h) = if rec.was_maximized {
+        (
+            rec.orig_left.max(0) + 40,
+            rec.orig_top.max(0) + 40,
+            rec.orig_width.clamp(640, 1280),
+            rec.orig_height.clamp(480, 800),
+        )
+    } else {
+        (
+            rec.orig_left,
+            rec.orig_top,
+            rec.orig_width.max(160),
+            rec.orig_height.max(100),
+        )
+    };
+
     let mut flags = SWP_SHOWWINDOW;
     let insert_after = if bring_to_front {
         HWND_TOP
@@ -114,14 +133,29 @@ pub fn restore_window_record(rec: &ParkedWindowRecord, bring_to_front: bool) -> 
         SetWindowPos(
             hwnd,
             insert_after,
-            rec.orig_left,
-            rec.orig_top,
-            rec.orig_width.max(160),
-            rec.orig_height.max(100),
+            target_left,
+            target_top,
+            target_w,
+            target_h,
             flags,
         )
     }
     .is_ok();
+
+    // Two-pass SetWindowPos handles cross-monitor DPI scaling transitions reliably.
+    if ok {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                target_left,
+                target_top,
+                target_w,
+                target_h,
+                flags,
+            );
+        }
+    }
 
     if rec.was_maximized {
         unsafe {
