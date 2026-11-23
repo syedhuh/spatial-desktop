@@ -43,6 +43,7 @@ pub enum GlobalHotkey {
     Exit,
     ToggleFullscreen,
     OpenStartMenu,
+    ToggleDock,
     ToggleFallbackKeyboard,
     PresetRectilinear,
     PresetBalancedPanini,
@@ -79,6 +80,7 @@ const HOTKEY_BINDINGS: &[(i32, GlobalHotkey)] = &[
     (VK_F12, GlobalHotkey::Exit),
     (0x46, GlobalHotkey::ToggleFullscreen),         // 'F'
     (0x57, GlobalHotkey::OpenStartMenu),            // 'W'
+    (0x44, GlobalHotkey::ToggleDock),               // 'D'
     (VK_F11, GlobalHotkey::ToggleFallbackKeyboard),
     (0x31, GlobalHotkey::PresetRectilinear),      // '1'
     (0x32, GlobalHotkey::PresetBalancedPanini),   // '2'

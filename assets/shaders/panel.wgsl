@@ -160,7 +160,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     rgb = mix(rgb, grab_color, grab_pill * mix(0.35, 0.88, max(is_focused, is_hovered)));
 
     let edge_alpha = 1.0 - smoothstep(-0.002, 0.001, d_edge);
-    var final_col = vec4<f32>(rgb, edge_alpha);
+    var final_col = vec4<f32>(rgb, edge_alpha * c_sample.a);
 
     if (camera.depth_params.z > 0.5) {
         final_col = vec4<f32>(linear_to_srgb(final_col.rgb), final_col.a);

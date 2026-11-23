@@ -6,7 +6,8 @@ pub mod raycast;
 use std::f32::consts::{PI, TAU};
 
 pub use raycast::{
-    classify_panel_region, panel_frame, panel_surface_point, DetailedPanelHit, PanelHitRegion,
+    classify_panel_region, intersect_panel, panel_frame, panel_surface_point, DetailedPanelHit,
+    PanelHitRegion,
 };
 pub use spatial_core::{
     OsWindowLifecycleEvent, OsWindowMetadata, Ray3D, SpatialWindowPose, WindowFocusTier,

@@ -10,7 +10,8 @@ use spatial_camera::{OrbitCamera, ProjectionPreset};
 use spatial_core::{
     CameraAutoReturnMode, CaptureError, ExternalGpuTexture, GpuBackendPreference, MouseButton,
     OsInputRouter, OsWindowController, OsWindowLifecycleEvent, PlatformError, SpatialWindowPose,
-    WindowCaptureProvider, WindowSurfaceHit, WindowSurfaceId,
+    TexturePixelFormat, WindowCaptureProvider, WindowFocusTier, WindowSurfaceHit,
+    WindowSurfaceId,
 };
 use spatial_input::{GestureConfig, InputDisambiguator, ModifiersState, PointerAction};
 use spatial_platform_mock::MockPlatform;
@@ -22,7 +23,10 @@ use spatial_platform_windows::{
     WindowsPlatformConfig,
 };
 use spatial_renderer::{RenderPanelInput, SpatialRenderer};
-use spatial_wm::{DetailedPanelHit, LayoutPreset, PanelHitRegion, SpatialWindowManager};
+use spatial_ui::{DockAction, SpatialDock, DOCK_SURFACE_ID};
+use spatial_wm::{
+    intersect_panel, DetailedPanelHit, LayoutPreset, PanelHitRegion, SpatialWindowManager,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
@@ -511,6 +515,9 @@ struct AppRuntime {
     popped_out_windows: Vec<WindowSurfaceId>,
     current_hover: Option<DetailedPanelHit>,
     grabbed_window: Option<WindowSurfaceId>,
+    dock: SpatialDock,
+    dock_visible: bool,
+    dock_hover_uv: Option<(f32, f32)>,
     show_cas: bool,
     gentle_arc_mode: bool,
     invert_orbit_drag: bool,
@@ -619,7 +626,7 @@ impl AppRuntime {
         println!("  [Ctrl+Alt+[ / ]]       : Cycle focused window backward / forward");
         println!("  [Ctrl+Alt+C / S / M]   : Toggle CAS / Curvature (1.0 vs 0.6) / Auto-Return mode");
         println!("  [Ctrl+Alt+N / Shift+N] : Pop out focused window to 2D / Restore popped window to 3D");
-        println!("  [Ctrl+Alt+F / W]       : Toggle Borderless Fullscreen | Open Windows Start Menu");
+        println!("  [Ctrl+Alt+F / W / D]   : Toggle Fullscreen | Start Menu | Toggle 3D Dock");
         println!("  [Ctrl+Alt+I / R]       : Toggle Invert Right-Drag / Recenter camera ([Ctrl+Alt+Space])");
         println!("  [Ctrl+Alt+- / +]       : Adjust FOV ([Ctrl+Alt+F11] fallback key mode)");
         println!("  [Ctrl+Alt+Esc / F12]   : Clean Exit (restores windows + auto-vdd if enabled)");
@@ -640,6 +647,9 @@ impl AppRuntime {
             popped_out_windows: Vec::new(),
             current_hover: None,
             grabbed_window: None,
+            dock: SpatialDock::new(),
+            dock_visible: true,
+            dock_hover_uv: None,
             show_cas: true,
             gentle_arc_mode: false,
             invert_orbit_drag: true,
@@ -665,7 +675,69 @@ impl AppRuntime {
         let h = size.height.max(1) as f32;
         let [cx, cy] = self.input.cursor_pos();
         let ray = self.camera.screen_to_ray(cx, cy, w, h);
+
+        if self.dock_visible {
+            let dock_pose = self.dock.pose(self.camera.yaw_rad());
+            if let Some((_, hit)) =
+                intersect_panel(DOCK_SURFACE_ID, &dock_pose, self.dock.pixel_size(), ray)
+            {
+                let uv = (hit.surface_hit.u, hit.surface_hit.v);
+                self.dock_hover_uv = Some(uv);
+                self.dock.set_hovered_uv(Some(uv));
+                self.current_hover = None;
+                return;
+            }
+        }
+        self.dock_hover_uv = None;
+        self.dock.set_hovered_uv(None);
         self.current_hover = self.wm.raycast(ray);
+    }
+
+    fn execute_dock_action(&mut self, action: DockAction, event_loop: &ActiveEventLoop) {
+        match action {
+            DockAction::OpenStartMenu => {
+                #[cfg(windows)]
+                {
+                    open_windows_start_menu(self.own_hwnd);
+                    println!("[Dock] Opened Windows Start Menu");
+                }
+                #[cfg(not(windows))]
+                println!("[Dock] Start Menu is Windows-only");
+            }
+            DockAction::LaunchApp { label, target } => {
+                launch_quick_app(label, target);
+            }
+            DockAction::SetCockpitLayout => {
+                self.wm.apply_layout_preset(LayoutPreset::Cockpit3Slot);
+                println!("[Dock] Layout -> Cockpit 3-Slot");
+            }
+            DockAction::SetSideBySideLayout => {
+                self.wm.apply_layout_preset(LayoutPreset::SideBySide2Slot);
+                println!("[Dock] Layout -> Side-by-Side 2-Slot");
+            }
+            DockAction::SetFree3dLayout => {
+                self.wm.apply_layout_preset(LayoutPreset::Free3d);
+                println!("[Dock] Layout -> Free 3D");
+            }
+            DockAction::RecenterCamera => {
+                self.camera.recenter();
+                println!("[Dock] Camera recentered");
+            }
+            DockAction::ToggleFullscreen => {
+                if self.window.fullscreen().is_some() {
+                    self.window.set_fullscreen(None);
+                    println!("[Dock] Mode -> Windowed");
+                } else {
+                    self.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    println!("[Dock] Mode -> Borderless Fullscreen");
+                }
+            }
+            DockAction::CleanExit => {
+                println!("[Dock] Clean exit requested — restoring hosted windows...");
+                event_loop.exit();
+            }
+        }
     }
 
     fn sync_platform_focus_and_throttles(&mut self) {
@@ -782,17 +854,27 @@ impl AppRuntime {
                             }
 
                             self.wm.focus_window(win_id, self.camera.yaw_rad(), hfov);
-                            let _ = self.platform.activate_window_focus(win_id);
+                            if let Err(err) = self.platform.activate_window_focus(win_id) {
+                                eprintln!("[Input] activate_window_focus({win_id:?}) error: {err}");
+                            }
                         }
-                        let _ = self.platform.route_pointer_button(hit.surface_hit, button, pressed);
+                        if let Err(err) = self
+                            .platform
+                            .route_pointer_button(hit.surface_hit, button, pressed)
+                        {
+                            eprintln!("[Input] route_pointer_button({win_id:?}) error: {err}", win_id = hit.surface_hit.window_id);
+                        }
                     }
                 }
                 PointerAction::PassScroll { delta_x, delta_y } => {
                     self.refresh_hover();
                     if let Some(hit) = self.current_hover {
-                        let _ = self
+                        if let Err(err) = self
                             .platform
-                            .route_pointer_scroll(hit.surface_hit, delta_x, delta_y);
+                            .route_pointer_scroll(hit.surface_hit, delta_x, delta_y)
+                        {
+                            eprintln!("[Input] route_pointer_scroll({win_id:?}) error: {err}", win_id = hit.surface_hit.window_id);
+                        }
                     }
                 }
                 PointerAction::AdjustDepth { delta_steps } => {
@@ -874,6 +956,7 @@ impl AppRuntime {
                     GlobalHotkey::Exit => KeyCode::Escape,
                     GlobalHotkey::ToggleFullscreen => KeyCode::KeyF,
                     GlobalHotkey::OpenStartMenu => KeyCode::KeyW,
+                    GlobalHotkey::ToggleDock => KeyCode::KeyD,
                     GlobalHotkey::ToggleFallbackKeyboard => KeyCode::F11,
                     GlobalHotkey::PresetRectilinear => KeyCode::Digit1,
                     GlobalHotkey::PresetBalancedPanini => KeyCode::Digit2,
@@ -958,6 +1041,17 @@ impl AppRuntime {
             KeyCode::KeyW => {
                 open_windows_start_menu(self.own_hwnd);
                 println!("[Shell] Opened Windows Start Menu");
+            }
+            KeyCode::KeyD => {
+                self.dock_visible = !self.dock_visible;
+                if !self.dock_visible {
+                    self.dock_hover_uv = None;
+                    self.dock.set_hovered_uv(None);
+                }
+                println!(
+                    "[Dock] 3D Quick Launcher -> {}",
+                    if self.dock_visible { "VISIBLE" } else { "HIDDEN" }
+                );
             }
             #[cfg(windows)]
             KeyCode::F11 => {
@@ -1199,11 +1293,35 @@ impl AppRuntime {
             self.refresh_hover();
         } else {
             self.current_hover = None;
+            self.dock_hover_uv = None;
         }
 
+        let layout_idx = match self.wm.layout_preset() {
+            LayoutPreset::Cockpit3Slot => 0,
+            LayoutPreset::SideBySide2Slot => 1,
+            LayoutPreset::Free3d => 2,
+        };
+        self.dock.set_active_layout(layout_idx);
+
+        if self.dock_visible {
+            if let Some((pixels, dw, dh, seq)) = self.dock.render_if_dirty() {
+                self.renderer.sync_window_texture(
+                    DOCK_SURFACE_ID,
+                    &ExternalGpuTexture::MockRgba8 {
+                        width: dw,
+                        height: dh,
+                        format: TexturePixelFormat::Rgba8UnormSrgb,
+                        frame_seq: seq,
+                        pixels,
+                    },
+                );
+            }
+        }
+
+        let dock_pose = self.dock.pose(self.camera.yaw_rad());
         let focused_id = self.wm.focused_id();
         let hovered_id = self.current_hover.map(|h| h.surface_hit.window_id);
-        let panels: Vec<RenderPanelInput<'_>> = self
+        let mut panels: Vec<RenderPanelInput<'_>> = self
             .wm
             .windows()
             .iter()
@@ -1217,15 +1335,40 @@ impl AppRuntime {
             })
             .collect();
 
-        let cursor_pose: Option<&SpatialWindowPose> = self
-            .current_hover
-            .and_then(|h| self.wm.get(h.surface_hit.window_id))
-            .map(|w| &w.pose);
+        if self.dock_visible {
+            panels.push(RenderPanelInput {
+                id: DOCK_SURFACE_ID,
+                pose: &dock_pose,
+                focus_tier: WindowFocusTier::FocusedPrimary,
+                hovered: self.dock_hover_uv.is_some(),
+                focused: true,
+                cas_strength: 0.20,
+            });
+        }
+
+        let dock_hit_for_cursor = if self.dock_visible {
+            self.dock_hover_uv.map(|(u, v)| {
+                WindowSurfaceHit::from_uv(DOCK_SURFACE_ID, u, v, self.dock.pixel_size(), 1.06)
+            })
+        } else {
+            None
+        };
+
+        let (cursor_hit_ref, cursor_pose): (Option<&WindowSurfaceHit>, Option<&SpatialWindowPose>) =
+            if let Some(ref dh) = dock_hit_for_cursor {
+                (Some(dh), Some(&dock_pose))
+            } else {
+                let pose = self
+                    .current_hover
+                    .and_then(|h| self.wm.get(h.surface_hit.window_id))
+                    .map(|w| &w.pose);
+                (self.current_hover.as_ref().map(|h| &h.surface_hit), pose)
+            };
 
         match self.renderer.render_frame(
             &self.camera,
             &panels,
-            self.current_hover.as_ref().map(|h| &h.surface_hit),
+            cursor_hit_ref,
             cursor_pose,
             self.show_cas,
         ) {
@@ -1273,6 +1416,27 @@ impl AppRuntime {
             pop_suffix
         ));
     }
+}
+
+#[cfg(windows)]
+fn launch_quick_app(label: &str, target: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Err(err) = std::process::Command::new("cmd")
+        .args(["/C", "start", "", target])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        eprintln!("[Dock] Failed to launch '{label}' ({target}): {err}");
+    } else {
+        println!("[Dock] Launched '{label}' ({target})");
+    }
+}
+
+#[cfg(not(windows))]
+fn launch_quick_app(label: &str, target: &str) {
+    println!("[Dock] Quick launch '{label}' ({target})");
 }
 
 struct SpatialDesktopApp {
@@ -1397,6 +1561,16 @@ impl ApplicationHandler for SpatialDesktopApp {
                     WinitMouseButton::Right => rt.input.on_right_button(pressed, pos),
                     WinitMouseButton::Left => {
                         rt.refresh_hover();
+                        if rt.dock_visible {
+                            if let Some((u, v)) = rt.dock_hover_uv {
+                                if pressed {
+                                    if let Some((_, action)) = rt.dock.hit_test(u, v) {
+                                        rt.execute_dock_action(action, event_loop);
+                                    }
+                                }
+                                return;
+                            }
+                        }
                         let mods = rt.input.modifiers();
                         let can_grab = if rt.platform.is_windows_live() {
                             rt.current_hover.is_some() && mods.alt

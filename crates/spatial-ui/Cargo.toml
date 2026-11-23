@@ -7,3 +7,4 @@ description = "SDF frosted-glass window chrome, bottom grab bars, top-right cont
 
 [dependencies]
 spatial-core.workspace = true
+fontdue.workspace = true

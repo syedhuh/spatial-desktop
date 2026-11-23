@@ -63,7 +63,7 @@ pub fn classify_panel_region(u: f32, v: f32) -> PanelHitRegion {
 }
 
 /// Exact analytical ray-plane / ray-cylinder intersection against a single spatial window panel.
-pub(crate) fn intersect_panel(
+pub fn intersect_panel(
     id: WindowSurfaceId,
     pose: &SpatialWindowPose,
     pixel_size: [u32; 2],

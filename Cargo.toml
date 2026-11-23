@@ -33,6 +33,7 @@ spatial-wm = { path = "crates/spatial-wm" }
 spatial-input = { path = "crates/spatial-input" }
 spatial-platform-mock = { path = "crates/spatial-platform-mock" }
 spatial-platform-windows = { path = "crates/spatial-platform-windows" }
+spatial-ui = { path = "crates/spatial-ui" }
 glam = "0.29"
 wgpu = "=22.1.0"
 winit = "=0.30.5"
@@ -45,7 +46,6 @@ winapi = { version = "0.3.9", features = ["d3d12", "winerror", "unknwnbase", "wi
 windows = "=0.52.0"
 
 # Pinned Phase 3-5 dependency versions (uncomment/add as each crate implements them so Cargo 1.100 stays 0-warning):
-# spatial-ui = { path = "crates/spatial-ui" }
 # spatial-perf = { path = "crates/spatial-perf" }
 # spatial-config = { path = "crates/spatial-config" }
 # thiserror = "1.0"

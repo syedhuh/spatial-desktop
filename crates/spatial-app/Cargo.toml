@@ -11,6 +11,7 @@ spatial-camera.workspace = true
 spatial-renderer.workspace = true
 spatial-input.workspace = true
 spatial-wm.workspace = true
+spatial-ui.workspace = true
 spatial-platform-mock.workspace = true
 wgpu.workspace = true
 winit.workspace = true
