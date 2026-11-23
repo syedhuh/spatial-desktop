@@ -410,6 +410,12 @@ impl WindowWgcStream {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut src_desc) };
 
+        if src_desc.Width != self.width || src_desc.Height != self.height {
+            // Skip this mismatched pre-resize surface and grab the next recreated pool frame immediately.
+            self.frame_arrived.store(true, Ordering::Release);
+            return Ok(None);
+        }
+
         let copy_w = src_desc.Width.min(self.width).max(1);
         let copy_h = src_desc.Height.min(self.height).max(1);
         let src_box = D3D11_BOX {

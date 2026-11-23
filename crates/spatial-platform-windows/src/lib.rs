@@ -39,6 +39,9 @@ pub use parking::{
 #[cfg(windows)]
 pub use platform::{hwnd_to_surface_id, surface_id_to_hwnd, WindowsPlatform, WindowsPlatformConfig};
 #[cfg(windows)]
-pub use vdd::{disable_virtual_display, enable_virtual_display};
+pub use vdd::{
+    collapse_to_primary_display, disable_virtual_display, enable_virtual_display,
+    extend_to_virtual_display,
+};
 #[cfg(windows)]
 pub use window_enum::{enumerate_capturable_windows, Win32WindowInfo};

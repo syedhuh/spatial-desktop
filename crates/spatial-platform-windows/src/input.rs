@@ -9,12 +9,12 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VK_CONTROL, VK_SHIFT,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, GetAncestor, GetCursorPos, GetDesktopWindow, GetSystemMetrics,
-    GetWindowRect, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
+    ChildWindowFromPointEx, GetAncestor, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
+    GetSystemMetrics, GetWindowRect, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
     WindowFromPoint, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -527,12 +527,30 @@ impl NativeInputRouter {
             let return_pt = self.capture_safe_return_cursor(parking_target);
             promote_window_topmost_temp(top_hwnd);
 
-            // Use direct SetCursorPos so Windows places the cursor precisely onto diagonal negative-Y
-            // Virtual Display coordinates (where MOUSEEVENTF_VIRTUALDESK mapping can clamp or drift).
+            // Use direct SetCursorPos plus a 1px relative hardware move so Chromium/CEF apps
+            // (including Spotify) update their raw pointer tracker before DOWN arrives.
             unsafe {
                 let _ = SetCursorPos(start_sx, start_sy);
             }
-            std::thread::sleep(Duration::from_millis(8));
+            let _ = send_virtual_desktop_mouse_events(&[
+                MOUSEINPUT {
+                    dx: 1,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+                MOUSEINPUT {
+                    dx: -1,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            ]);
+            std::thread::sleep(Duration::from_millis(4));
 
             let mut cur_pt = POINT::default();
             let actual_cursor = if unsafe { GetCursorPos(&mut cur_pt).is_ok() } {
@@ -546,19 +564,9 @@ impl NativeInputRouter {
             } else {
                 HWND::default()
             };
-            println!(
-                "[Input] VDD click target=0x{:x} bounds={:?} pt=({},{}) cursor={:?} hit_root=0x{:x} match={}",
-                top_hwnd,
-                bounds,
-                start_sx,
-                start_sy,
-                actual_cursor,
-                hit_root.0,
-                hit_root.0 == top_hwnd
-            );
 
             let res = send_virtual_desktop_mouse_events(&[button_mouse_input(down_flag, mouse_data)]);
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(10));
 
             if is_vdd_drag((start_sx, start_sy), (end_sx, end_sy)) {
                 let mid_x = (start_sx + end_sx) / 2;
@@ -566,13 +574,26 @@ impl NativeInputRouter {
                 unsafe {
                     let _ = SetCursorPos(mid_x, mid_y);
                 }
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(Duration::from_millis(3));
                 unsafe {
                     let _ = SetCursorPos(end_sx, end_sy);
                 }
             }
             let _ = send_virtual_desktop_mouse_events(&[button_mouse_input(up_flag, mouse_data)]);
             std::thread::sleep(Duration::from_millis(6));
+
+            let fg_after = unsafe { GetForegroundWindow() };
+            println!(
+                "[Input] VDD click target=0x{:x} bounds={:?} pt=({},{}) cursor={:?} hit_root=0x{:x} match={} fg_after=0x{:x}",
+                top_hwnd,
+                bounds,
+                start_sx,
+                start_sy,
+                actual_cursor,
+                hit_root.0,
+                hit_root.0 == top_hwnd,
+                fg_after.0
+            );
 
             restore_window_notopmost(top_hwnd);
             if let Some((rx, ry)) = return_pt {
@@ -637,7 +658,7 @@ impl NativeInputRouter {
             unsafe {
                 let _ = SetCursorPos(sx, sy);
             }
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(1));
 
             let mut events = Vec::with_capacity(2);
             if dy_ticks != 0 {
@@ -647,7 +668,7 @@ impl NativeInputRouter {
                 events.push(button_mouse_input(MOUSEEVENTF_HWHEEL, dx_ticks as u32));
             }
             let res = send_virtual_desktop_mouse_events(&events);
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(1));
             restore_window_notopmost(top_hwnd);
             if let Some((rx, ry)) = return_pt {
                 unsafe {

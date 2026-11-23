@@ -109,6 +109,10 @@ impl SpatialWindowManager {
                 let id = metadata.id;
                 let requires_popout = metadata.requires_2d_fallback;
                 if let Some(win) = self.get_mut(id) {
+                    if win.metadata.pixel_size != metadata.pixel_size {
+                        win.pose.size_m = size_from_pixel_bounds(metadata.pixel_size);
+                        win.pose = win.pose.clamped();
+                    }
                     win.metadata = metadata;
                     if requires_popout {
                         win.focus_tier = WindowFocusTier::Native2dPopOut;
@@ -765,5 +769,20 @@ mod tests {
         let reset = wm.get(id).unwrap().pose;
         assert!((reset.local_yaw_tilt_rad - 0.0).abs() < 1e-6);
         assert!((reset.local_pitch_tilt_rad - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn updated_pixel_size_updates_panel_aspect_ratio() {
+        let mut wm = SpatialWindowManager::new();
+        let mut meta = make_meta(1, "Resizable");
+        wm.apply_lifecycle_event(OsWindowLifecycleEvent::Created(meta.clone()));
+        let before = wm.get(WindowSurfaceId(1)).unwrap().pose.size_m;
+
+        meta.pixel_size = [1000, 1000];
+        wm.apply_lifecycle_event(OsWindowLifecycleEvent::Updated(meta));
+        let after = wm.get(WindowSurfaceId(1)).unwrap().pose.size_m;
+
+        assert!((before[0] / before[1] - (1280.0 / 720.0)).abs() < 1e-3);
+        assert!((after[0] - after[1]).abs() < 1e-4);
     }
 }

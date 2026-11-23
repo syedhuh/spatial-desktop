@@ -1,8 +1,8 @@
-//! Spatial 3D frosted-glass Quick Launcher Dock (`P2-04`, `P6-01`).
+//! Spatial 3D visionOS-inspired frosted-glass Quick Launcher Dock (`P2-04`, `P6-01`).
 //!
-//! Renders a translucent visionOS-inspired glass pill bar curved gently below the
-//! user's horizon, following `camera_yaw_rad` around 360 degrees with pinned app
-//! launchers, Windows Start Menu access, layout switchers, fullscreen, and clean exit.
+//! Renders a translucent floating glass capsule gently curved below the user's gaze,
+//! tracking `camera_yaw_rad` around 360 degrees with crisp vector icon glyphs, pinned
+//! app launchers, Windows Start Menu access, layout pills, fullscreen toggle, and clean exit.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,11 +15,13 @@ use spatial_core::{SpatialWindowPose, WindowSurfaceId};
 /// Reserved virtual surface ID for the in-3D Quick Launcher Dock texture/panel.
 pub const DOCK_SURFACE_ID: WindowSurfaceId = WindowSurfaceId(0xD0CC_0001);
 
-const DOCK_WIDTH: u32 = 1360;
-const DOCK_HEIGHT: u32 = 116;
-const BTN_TOP_PX: i32 = 18;
-const BTN_BOTTOM_PX: i32 = 98;
-const TEXT_PX_SIZE: f32 = 22.0;
+const DOCK_WIDTH: u32 = 1440;
+const DOCK_HEIGHT: u32 = 200;
+const CAPSULE_TOP: i32 = 56;
+const CAPSULE_BOTTOM: i32 = 144;
+const PILL_TOP_PX: i32 = 66;
+const PILL_BOTTOM_PX: i32 = 134;
+const TEXT_PX_SIZE: f32 = 20.0;
 
 /// Interactive action triggered by clicking a pill button on [`SpatialDock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,12 +40,19 @@ pub enum DockAction {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DockButtonDef {
-    label: &'static str,
-    accent: [u8; 3],
-    group_divider_before: bool,
-    layout_idx: Option<usize>,
-    action: DockActionSpec,
+enum IconKind {
+    StartGrid,
+    BrowserRing,
+    AudioWaves,
+    Folder,
+    TerminalPrompt,
+    SettingsGear,
+    Layout3Slot,
+    Layout2Slot,
+    LayoutFree3d,
+    Reticle,
+    FullscreenFrame,
+    PowerExit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,38 +82,53 @@ impl DockActionSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DockButtonDef {
+    label: &'static str,
+    accent: [u8; 3],
+    icon: IconKind,
+    group_divider_before: bool,
+    layout_idx: Option<usize>,
+    action: DockActionSpec,
+}
+
 const DEFAULT_BUTTONS: &[DockButtonDef] = &[
     DockButtonDef {
         label: "Start",
         accent: [56, 189, 248],
+        icon: IconKind::StartGrid,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::OpenStartMenu,
     },
     DockButtonDef {
         label: "Vivaldi",
-        accent: [244, 63, 94],
+        accent: [251, 113, 133],
+        icon: IconKind::BrowserRing,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::LaunchApp("vivaldi"),
     },
     DockButtonDef {
         label: "Spotify",
-        accent: [34, 197, 94],
+        accent: [74, 222, 128],
+        icon: IconKind::AudioWaves,
         group_divider_before: false,
         layout_idx: None,
-        action: DockActionSpec::LaunchApp("spotify"),
+        action: DockActionSpec::LaunchApp("spotify:"),
     },
     DockButtonDef {
         label: "Files",
-        accent: [245, 158, 11],
+        accent: [251, 191, 36],
+        icon: IconKind::Folder,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::LaunchApp("explorer.exe"),
     },
     DockButtonDef {
-        label: "Terminal",
-        accent: [129, 140, 248],
+        label: "Term",
+        accent: [165, 180, 252],
+        icon: IconKind::TerminalPrompt,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::LaunchApp("wt.exe"),
@@ -112,6 +136,7 @@ const DEFAULT_BUTTONS: &[DockButtonDef] = &[
     DockButtonDef {
         label: "Settings",
         accent: [148, 163, 184],
+        icon: IconKind::SettingsGear,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::LaunchApp("ms-settings:"),
@@ -119,6 +144,7 @@ const DEFAULT_BUTTONS: &[DockButtonDef] = &[
     DockButtonDef {
         label: "Cockpit",
         accent: [56, 189, 248],
+        icon: IconKind::Layout3Slot,
         group_divider_before: true,
         layout_idx: Some(0),
         action: DockActionSpec::SetCockpitLayout,
@@ -126,6 +152,7 @@ const DEFAULT_BUTTONS: &[DockButtonDef] = &[
     DockButtonDef {
         label: "2-Slot",
         accent: [56, 189, 248],
+        icon: IconKind::Layout2Slot,
         group_divider_before: false,
         layout_idx: Some(1),
         action: DockActionSpec::SetSideBySideLayout,
@@ -133,13 +160,15 @@ const DEFAULT_BUTTONS: &[DockButtonDef] = &[
     DockButtonDef {
         label: "Free 3D",
         accent: [56, 189, 248],
+        icon: IconKind::LayoutFree3d,
         group_divider_before: false,
         layout_idx: Some(2),
         action: DockActionSpec::SetFree3dLayout,
     },
     DockButtonDef {
         label: "Center",
-        accent: [167, 139, 250],
+        accent: [192, 132, 252],
+        icon: IconKind::Reticle,
         group_divider_before: true,
         layout_idx: None,
         action: DockActionSpec::RecenterCamera,
@@ -147,13 +176,15 @@ const DEFAULT_BUTTONS: &[DockButtonDef] = &[
     DockButtonDef {
         label: "Full",
         accent: [96, 165, 250],
+        icon: IconKind::FullscreenFrame,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::ToggleFullscreen,
     },
     DockButtonDef {
         label: "Exit",
-        accent: [239, 68, 68],
+        accent: [248, 113, 113],
+        icon: IconKind::PowerExit,
         group_divider_before: false,
         layout_idx: None,
         action: DockActionSpec::CleanExit,
@@ -169,9 +200,9 @@ struct DockButtonRect {
 fn compute_button_rects() -> (Vec<DockButtonRect>, Vec<i32>) {
     let mut rects = Vec::with_capacity(DEFAULT_BUTTONS.len());
     let mut dividers = Vec::new();
-    let pad_x = 24;
-    let gap = 10;
-    let divider_extra = 16;
+    let pad_x = 26;
+    let gap = 6;
+    let divider_extra = 20;
 
     let count = DEFAULT_BUTTONS.len() as i32;
     let divider_count = DEFAULT_BUTTONS
@@ -185,7 +216,7 @@ fn compute_button_rects() -> (Vec<DockButtonRect>, Vec<i32>) {
     let mut x = pad_x;
     for def in DEFAULT_BUTTONS {
         if def.group_divider_before {
-            dividers.push(x + (gap + divider_extra) / 2 - gap / 2);
+            dividers.push(x + divider_extra / 2 - gap / 2);
             x += divider_extra;
         }
         rects.push(DockButtonRect {
@@ -215,12 +246,12 @@ struct DockTextRasterizer {
 impl DockTextRasterizer {
     fn load() -> Self {
         let candidates = [
-            "C:/Windows/Fonts/segoeuib.ttf",
+            "C:/Windows/Fonts/seguisb.ttf",
             "C:/Windows/Fonts/segoeui.ttf",
-            "C:/Windows/Fonts/consolab.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         ];
         for path in candidates {
             if Path::new(path).exists() {
@@ -242,7 +273,7 @@ impl DockTextRasterizer {
 
     fn measure_width(&mut self, text: &str) -> i32 {
         let Some(ref font) = self.font else {
-            return (text.chars().count() as i32) * 14;
+            return (text.chars().count() as i32) * 11;
         };
         let mut w = 0.0f32;
         for ch in text.chars() {
@@ -262,12 +293,18 @@ impl DockTextRasterizer {
         w.round() as i32
     }
 
-    fn draw_centered(&mut self, buf: &mut [u8], w: u32, h: u32, cx: i32, cy: i32, text: &str, color: [u8; 3]) {
-        let text_w = self.measure_width(text);
-        let start_x = cx - text_w / 2;
-
+    fn draw_text_left(
+        &mut self,
+        buf: &mut [u8],
+        w: u32,
+        h: u32,
+        start_x: i32,
+        cy: i32,
+        text: &str,
+        color: [u8; 3],
+    ) {
         let Some(ref font) = self.font else {
-            draw_bitmap_fallback(buf, w, h, start_x, cy - 7, text, color);
+            draw_bitmap_fallback(buf, w, h, start_x, cy - 6, text, color);
             return;
         };
 
@@ -301,10 +338,9 @@ impl DockTextRasterizer {
                         continue;
                     }
                     let cov = glyph.bitmap[row * glyph.width + col];
-                    if cov == 0 {
-                        continue;
+                    if cov > 0 {
+                        blend_pixel(buf, w, px as u32, py as u32, color, cov);
                     }
-                    blend_pixel(buf, w, px as u32, py as u32, color, cov);
                 }
             }
             cursor_x += glyph.advance_width;
@@ -314,6 +350,9 @@ impl DockTextRasterizer {
 
 #[inline]
 fn blend_pixel(buf: &mut [u8], w: u32, x: u32, y: u32, rgb: [u8; 3], alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
     let idx = ((y * w + x) * 4) as usize;
     let a = alpha as u16;
     let inv = 255 - a;
@@ -321,6 +360,59 @@ fn blend_pixel(buf: &mut [u8], w: u32, x: u32, y: u32, rgb: [u8; 3], alpha: u8) 
     buf[idx + 1] = ((buf[idx + 1] as u16 * inv + rgb[1] as u16 * a) / 255) as u8;
     buf[idx + 2] = ((buf[idx + 2] as u16 * inv + rgb[2] as u16 * a) / 255) as u8;
     buf[idx + 3] = buf[idx + 3].max(alpha);
+}
+
+fn fill_glass_capsule(
+    buf: &mut [u8],
+    buf_w: u32,
+    y0: u32,
+    y1: u32,
+    top_col: [u8; 4],
+    bot_col: [u8; 4],
+    rim_col: [u8; 4],
+) {
+    let cap_h = y1.saturating_sub(y0).max(1);
+    let cx = 0.5 * buf_w as f32;
+    let cy = 0.5 * (y0 + y1) as f32;
+    let hx = cx - 2.0;
+    let hy = 0.5 * cap_h as f32 - 1.0;
+    let r = hy;
+
+    for py in y0..y1 {
+        let rel_y = py - y0;
+        let t = rel_y as f32 / cap_h.saturating_sub(1).max(1) as f32;
+        let base_r = top_col[0] as f32 * (1.0 - t) + bot_col[0] as f32 * t;
+        let base_g = top_col[1] as f32 * (1.0 - t) + bot_col[1] as f32 * t;
+        let base_b = top_col[2] as f32 * (1.0 - t) + bot_col[2] as f32 * t;
+        let base_a = top_col[3] as f32 * (1.0 - t) + bot_col[3] as f32 * t;
+        let sheen = if rel_y < 20 { (1.0 - rel_y as f32 / 20.0) * 16.0 } else { 0.0 };
+
+        let dy = (py as f32 + 0.5 - cy).abs() - (hy - r);
+        for px in 0..buf_w {
+            let dx = (px as f32 + 0.5 - cx).abs() - (hx - r);
+            let sd = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            if sd > 1.0 {
+                continue;
+            }
+            let edge_cov = (1.0 - sd).clamp(0.0, 1.0);
+            let rim_factor = if sd > -2.0 {
+                ((sd + 2.0) / 1.5).clamp(0.0, 1.0) * (rim_col[3] as f32 / 255.0)
+            } else {
+                0.0
+            };
+
+            let r_out = (base_r + sheen) * (1.0 - rim_factor) + rim_col[0] as f32 * rim_factor;
+            let g_out = (base_g + sheen) * (1.0 - rim_factor) + rim_col[1] as f32 * rim_factor;
+            let b_out = (base_b + sheen) * (1.0 - rim_factor) + rim_col[2] as f32 * rim_factor;
+            let a_out = (base_a + rim_factor * 40.0).min(242.0) * edge_cov;
+
+            let idx = ((py * buf_w + px) * 4) as usize;
+            buf[idx] = r_out.clamp(0.0, 255.0) as u8;
+            buf[idx + 1] = g_out.clamp(0.0, 255.0) as u8;
+            buf[idx + 2] = b_out.clamp(0.0, 255.0) as u8;
+            buf[idx + 3] = a_out.clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 fn fill_rounded_rect_rgba(
@@ -340,33 +432,125 @@ fn fill_rounded_rect_rgba(
     let hy = 0.5 * (y1 - y0) as f32;
     let r = radius.min(hx).min(hy);
 
-    let px0 = x0.max(0);
-    let py0 = y0.max(0);
-    let px1 = x1.min(buf_w as i32);
-    let py1 = y1.min(buf_h as i32);
-
-    for py in py0..py1 {
+    for py in y0.max(0)..y1.min(buf_h as i32) {
         let dy = (py as f32 + 0.5 - cy).abs() - (hy - r);
-        for px in px0..px1 {
+        for px in x0.max(0)..x1.min(buf_w as i32) {
             let dx = (px as f32 + 0.5 - cx).abs() - (hx - r);
-            let outside = dx.max(0.0).hypot(dy.max(0.0));
-            let inside = dx.max(dy).min(0.0);
-            let sd = outside + inside - r;
+            let sd = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
             if sd > 0.75 {
                 continue;
             }
             let cov = (0.75 - sd).clamp(0.0, 1.0);
             let a = ((color[3] as f32) * cov).round() as u8;
-            if a == 0 {
-                continue;
+            blend_pixel(buf, buf_w, px as u32, py as u32, [color[0], color[1], color[2]], a);
+        }
+    }
+}
+
+fn fill_disc(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, radius: f32, color: [u8; 3], alpha: u8) {
+    let x0 = (cx - radius - 1.0).floor().max(0.0) as i32;
+    let y0 = (cy - radius - 1.0).floor().max(0.0) as i32;
+    let x1 = (cx + radius + 1.5).ceil().min(w as f32) as i32;
+    let y1 = (cy + radius + 1.5).ceil().min(h as f32) as i32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dist = ((px as f32 + 0.5) - cx).hypot((py as f32 + 0.5) - cy);
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(buf, w, px as u32, py as u32, color, ((alpha as f32) * cov) as u8);
             }
-            let idx = ((py as u32 * buf_w + px as u32) * 4) as usize;
-            let src_a = a as u16;
-            let inv_a = 255 - src_a;
-            buf[idx] = ((buf[idx] as u16 * inv_a + color[0] as u16 * src_a) / 255) as u8;
-            buf[idx + 1] = ((buf[idx + 1] as u16 * inv_a + color[1] as u16 * src_a) / 255) as u8;
-            buf[idx + 2] = ((buf[idx + 2] as u16 * inv_a + color[2] as u16 * src_a) / 255) as u8;
-            buf[idx + 3] = buf[idx + 3].saturating_add(((inv_a * src_a) / 255) as u8).max(a);
+        }
+    }
+}
+
+fn fill_ring(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    r_mid: f32,
+    half_thick: f32,
+    color: [u8; 3],
+    alpha: u8,
+) {
+    let outer = r_mid + half_thick + 1.5;
+    let x0 = (cx - outer).floor().max(0.0) as i32;
+    let y0 = (cy - outer).floor().max(0.0) as i32;
+    let x1 = (cx + outer).ceil().min(w as f32) as i32;
+    let y1 = (cy + outer).ceil().min(h as f32) as i32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dist = ((px as f32 + 0.5) - cx).hypot((py as f32 + 0.5) - cy);
+            let cov = (half_thick + 0.5 - (dist - r_mid).abs()).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(buf, w, px as u32, py as u32, color, ((alpha as f32) * cov) as u8);
+            }
+        }
+    }
+}
+
+fn draw_icon_glyph(buf: &mut [u8], w: u32, h: u32, kind: IconKind, cx: i32, cy: i32, accent: [u8; 3]) {
+    let fcx = cx as f32;
+    let fcy = cy as f32;
+    match kind {
+        IconKind::StartGrid => {
+            for r in [(-7, -1), (1, 7)] {
+                for c in [(-7, -1), (1, 7)] {
+                    fill_rounded_rect_rgba(buf, w, h, cx + c.0, cy + r.0, cx + c.1, cy + r.1, 1.5, [accent[0], accent[1], accent[2], 235]);
+                }
+            }
+        }
+        IconKind::BrowserRing => {
+            fill_ring(buf, w, h, fcx, fcy, 6.5, 1.8, accent, 240);
+            fill_disc(buf, w, h, fcx, fcy, 2.5, accent, 245);
+        }
+        IconKind::AudioWaves => {
+            fill_disc(buf, w, h, fcx, fcy, 8.0, accent, 42);
+            fill_rounded_rect_rgba(buf, w, h, cx - 5, cy - 4, cx + 5, cy - 2, 1.0, [accent[0], accent[1], accent[2], 245]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 4, cy - 1, cx + 4, cy + 1, 1.0, [accent[0], accent[1], accent[2], 230]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 3, cy + 2, cx + 3, cy + 4, 1.0, [accent[0], accent[1], accent[2], 210]);
+        }
+        IconKind::Folder => {
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 6, cx - 1, cy - 3, 1.5, [accent[0], accent[1], accent[2], 240]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 4, cx + 7, cy + 6, 2.0, [accent[0], accent[1], accent[2], 225]);
+        }
+        IconKind::TerminalPrompt => {
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 6, cx + 7, cy + 6, 2.5, [accent[0], accent[1], accent[2], 52]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 4, cy - 3, cx - 1, cy - 1, 0.8, [accent[0], accent[1], accent[2], 245]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 2, cy - 1, cx, cy + 1, 0.8, [accent[0], accent[1], accent[2], 245]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 4, cy + 1, cx - 1, cy + 3, 0.8, [accent[0], accent[1], accent[2], 245]);
+            fill_rounded_rect_rgba(buf, w, h, cx + 1, cy + 2, cx + 5, cy + 4, 0.8, [accent[0], accent[1], accent[2], 240]);
+        }
+        IconKind::SettingsGear => {
+            fill_ring(buf, w, h, fcx, fcy, 5.5, 1.7, accent, 235);
+            fill_disc(buf, w, h, fcx, fcy, 2.0, accent, 220);
+        }
+        IconKind::Layout3Slot => {
+            fill_rounded_rect_rgba(buf, w, h, cx - 8, cy - 4, cx - 4, cy + 4, 1.0, [accent[0], accent[1], accent[2], 200]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 2, cy - 5, cx + 2, cy + 5, 1.0, [accent[0], accent[1], accent[2], 245]);
+            fill_rounded_rect_rgba(buf, w, h, cx + 4, cy - 4, cx + 8, cy + 4, 1.0, [accent[0], accent[1], accent[2], 200]);
+        }
+        IconKind::Layout2Slot => {
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 5, cx - 1, cy + 5, 1.2, [accent[0], accent[1], accent[2], 235]);
+            fill_rounded_rect_rgba(buf, w, h, cx + 1, cy - 5, cx + 7, cy + 5, 1.2, [accent[0], accent[1], accent[2], 235]);
+        }
+        IconKind::LayoutFree3d => {
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 6, cx, cy + 2, 1.2, [accent[0], accent[1], accent[2], 220]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 1, cy - 2, cx + 7, cy + 6, 1.2, [accent[0], accent[1], accent[2], 245]);
+        }
+        IconKind::Reticle => {
+            fill_ring(buf, w, h, fcx, fcy, 6.0, 1.4, accent, 235);
+            fill_disc(buf, w, h, fcx, fcy, 2.0, accent, 245);
+        }
+        IconKind::FullscreenFrame => {
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 5, cx + 7, cy + 5, 1.5, [accent[0], accent[1], accent[2], 60]);
+            fill_rounded_rect_rgba(buf, w, h, cx - 7, cy - 5, cx - 2, cy - 3, 0.8, [accent[0], accent[1], accent[2], 245]);
+            fill_rounded_rect_rgba(buf, w, h, cx + 2, cy + 3, cx + 7, cy + 5, 0.8, [accent[0], accent[1], accent[2], 245]);
+        }
+        IconKind::PowerExit => {
+            fill_ring(buf, w, h, fcx, fcy + 1.0, 5.5, 1.6, accent, 240);
+            fill_rounded_rect_rgba(buf, w, h, cx - 1, cy - 7, cx + 1, cy + 1, 0.8, [accent[0], accent[1], accent[2], 250]);
         }
     }
 }
@@ -379,21 +563,21 @@ fn draw_bitmap_fallback(buf: &mut [u8], w: u32, h: u32, x0: i32, y0: i32, text: 
             if py < 0 || py >= h as i32 {
                 continue;
             }
-            for dx in 0..8 {
+            for dx in 0..7 {
                 let px = cx + dx;
                 if px < 0 || px >= w as i32 {
                     continue;
                 }
-                if dy == 0 || dy == 9 || dx == 0 || dx == 7 {
+                if dy == 0 || dy == 9 || dx == 0 || dx == 6 {
                     blend_pixel(buf, w, px as u32, py as u32, color, 200);
                 }
             }
         }
-        cx += 12;
+        cx += 10;
     }
 }
 
-/// Interactive frosted-glass 3D Quick Launcher & Workspace Control Dock (`P2-04`, `P6-01`).
+/// Interactive visionOS-style frosted-glass 3D Quick Launcher & Workspace Control Dock (`P2-04`, `P6-01`).
 pub struct SpatialDock {
     buttons: Vec<DockButtonRect>,
     dividers: Vec<i32>,
@@ -413,7 +597,7 @@ impl Default for SpatialDock {
 }
 
 impl SpatialDock {
-    /// Creates a new frosted-glass 3D Dock at `1360x116` resolution.
+    /// Creates a new frosted-glass 3D Dock at `1440x92` resolution.
     pub fn new() -> Self {
         let (buttons, dividers) = compute_button_rects();
         let len = (DOCK_WIDTH * DOCK_HEIGHT * 4) as usize;
@@ -436,15 +620,16 @@ impl SpatialDock {
     }
 
     /// Returns the world-space spherical pose anchored gently below the user's current view yaw.
+    /// Matches the `1440x200` (`7.2:1`) canvas 1-to-1 while respecting `SpatialWindowPose::clamped()`.
     pub fn pose(&self, camera_yaw_rad: f32) -> SpatialWindowPose {
         SpatialWindowPose {
             azimuth_rad: camera_yaw_rad,
-            elevation_rad: (-22.0_f32).to_radians(),
-            radius_m: 1.06,
+            elevation_rad: (-23.5_f32).to_radians(),
+            radius_m: 1.38,
             local_yaw_tilt_rad: 0.0,
-            local_pitch_tilt_rad: -0.18,
-            size_m: [0.88, 0.075],
-            curvature: 0.32,
+            local_pitch_tilt_rad: -0.16,
+            size_m: [1.08, 0.15],
+            curvature: 0.24,
         }
         .clamped()
     }
@@ -457,11 +642,12 @@ impl SpatialDock {
         }
     }
 
-    /// Maps a panel UV hit in `[0, 1]^2` onto a Dock button index and [`DockAction`].
+    /// Maps a panel UV hit in `[0, 1]^2` onto a Dock button index and [`DockAction`],
+    /// ignoring transparent outer margins outside the visible glass capsule.
     pub fn hit_test(&self, u: f32, v: f32) -> Option<(usize, DockAction)> {
         let px = (u * DOCK_WIDTH as f32) as i32;
         let py = (v * DOCK_HEIGHT as f32) as i32;
-        if !(8..(DOCK_HEIGHT as i32 - 8)).contains(&py) {
+        if !(CAPSULE_TOP..=CAPSULE_BOTTOM).contains(&py) {
             return None;
         }
         for (idx, btn) in self.buttons.iter().enumerate() {
@@ -491,94 +677,104 @@ impl SpatialDock {
         let buf = &mut self.pixels;
         buf.fill(0);
 
-        // Translucent visionOS-style slate glass backdrop.
-        fill_rounded_rect_rgba(
+        fill_glass_capsule(
             buf,
             DOCK_WIDTH,
-            DOCK_HEIGHT,
-            0,
-            0,
-            DOCK_WIDTH as i32,
-            DOCK_HEIGHT as i32,
-            26.0,
-            [12, 18, 30, 214],
+            CAPSULE_TOP as u32,
+            CAPSULE_BOTTOM as u32,
+            [20, 28, 44, 206],
+            [10, 15, 26, 224],
+            [210, 232, 255, 58],
         );
 
-        // Subtle inner top specular rim along the glass pill.
-        fill_rounded_rect_rgba(
-            buf,
-            DOCK_WIDTH,
-            DOCK_HEIGHT,
-            10,
-            4,
-            DOCK_WIDTH as i32 - 10,
-            10,
-            3.0,
-            [180, 220, 255, 34],
-        );
-
-        // Category dividers separating Apps / Layouts / Controls.
         for &dx in &self.dividers {
             fill_rounded_rect_rgba(
                 buf,
                 DOCK_WIDTH,
                 DOCK_HEIGHT,
                 dx,
-                26,
+                CAPSULE_TOP + 20,
                 dx + 2,
-                DOCK_HEIGHT as i32 - 26,
+                CAPSULE_BOTTOM - 20,
                 1.0,
-                [148, 163, 184, 70],
+                [220, 235, 255, 42],
             );
         }
 
         for (idx, btn) in self.buttons.iter().enumerate() {
             let hovered = self.hovered_index == Some(idx);
             let active_layout = btn.def.layout_idx == Some(self.active_layout_idx);
-            let fill = if hovered {
-                [38, 60, 96, 238]
-            } else if active_layout {
-                [26, 48, 82, 228]
-            } else {
-                [20, 30, 48, 198]
-            };
-
-            fill_rounded_rect_rgba(
-                buf,
-                DOCK_WIDTH,
-                DOCK_HEIGHT,
-                btn.x0,
-                BTN_TOP_PX,
-                btn.x1,
-                BTN_BOTTOM_PX,
-                14.0,
-                fill,
-            );
-
-            // Top accent indicator bar on each frosted button.
             let acc = btn.def.accent;
-            let bar_alpha = if hovered || active_layout { 255 } else { 185 };
-            fill_rounded_rect_rgba(
-                buf,
-                DOCK_WIDTH,
-                DOCK_HEIGHT,
-                btn.x0 + 14,
-                BTN_TOP_PX + 6,
-                btn.x1 - 14,
-                BTN_TOP_PX + 10,
-                2.0,
-                [acc[0], acc[1], acc[2], bar_alpha],
-            );
 
+            if hovered {
+                fill_rounded_rect_rgba(
+                    buf,
+                    DOCK_WIDTH,
+                    DOCK_HEIGHT,
+                    btn.x0,
+                    PILL_TOP_PX,
+                    btn.x1,
+                    PILL_BOTTOM_PX,
+                    18.0,
+                    [255, 255, 255, 36],
+                );
+                fill_rounded_rect_rgba(
+                    buf,
+                    DOCK_WIDTH,
+                    DOCK_HEIGHT,
+                    btn.x0 + 10,
+                    PILL_TOP_PX + 2,
+                    btn.x1 - 10,
+                    PILL_TOP_PX + 4,
+                    1.0,
+                    [255, 255, 255, 56],
+                );
+            } else if active_layout {
+                fill_rounded_rect_rgba(
+                    buf,
+                    DOCK_WIDTH,
+                    DOCK_HEIGHT,
+                    btn.x0,
+                    PILL_TOP_PX,
+                    btn.x1,
+                    PILL_BOTTOM_PX,
+                    18.0,
+                    [56, 189, 248, 34],
+                );
+            }
+
+            if active_layout || hovered {
+                let mid = (btn.x0 + btn.x1) / 2;
+                let half_u = if active_layout { 16 } else { 12 };
+                fill_rounded_rect_rgba(
+                    buf,
+                    DOCK_WIDTH,
+                    DOCK_HEIGHT,
+                    mid - half_u,
+                    PILL_BOTTOM_PX - 6,
+                    mid + half_u,
+                    PILL_BOTTOM_PX - 3,
+                    1.5,
+                    [acc[0], acc[1], acc[2], if hovered { 245 } else { 210 }],
+                );
+            }
+
+            let text_w = self.rasterizer.measure_width(btn.def.label);
+            let icon_space = 20;
+            let content_w = icon_space + text_w;
+            let content_left = (btn.x0 + btn.x1 - content_w) / 2;
+            let icon_cx = content_left + 7;
+            let text_x = content_left + icon_space;
+            let cy = (PILL_TOP_PX + PILL_BOTTOM_PX) / 2 - 1;
+
+            draw_icon_glyph(buf, DOCK_WIDTH, DOCK_HEIGHT, btn.def.icon, icon_cx, cy, acc);
             let text_col = if hovered || active_layout {
-                [248, 250, 252]
+                [250, 252, 255]
             } else {
-                [214, 224, 238]
+                [214, 224, 240]
             };
-            let cx = (btn.x0 + btn.x1) / 2;
-            let cy = (BTN_TOP_PX + BTN_BOTTOM_PX) / 2 + 4;
             self.rasterizer
-                .draw_centered(buf, DOCK_WIDTH, DOCK_HEIGHT, cx, cy, btn.def.label, text_col);
+                .draw_text_left(buf, DOCK_WIDTH, DOCK_HEIGHT, text_x, cy, btn.def.label, text_col);
         }
 
         self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
@@ -597,16 +793,28 @@ mod tests {
         let mut dock = SpatialDock::new();
         assert_eq!(dock.pixel_size(), [DOCK_WIDTH, DOCK_HEIGHT]);
 
-        // Hit Start (leftmost pill) and Exit (rightmost pill).
+        // Transparent padding outside the capsule must not intercept hits.
+        assert!(dock.hit_test(0.5, 0.05).is_none());
+
         let (first_idx, first_act) = dock.hit_test(0.05, 0.5).expect("should hit Start button");
         assert_eq!(first_idx, 0);
         assert_eq!(first_act, DockAction::OpenStartMenu);
+
+        let (spotify_idx, spotify_act) =
+            dock.hit_test(0.21, 0.5).expect("should hit Spotify button");
+        assert_eq!(spotify_idx, 2);
+        assert_eq!(
+            spotify_act,
+            DockAction::LaunchApp {
+                label: "Spotify",
+                target: "spotify:"
+            }
+        );
 
         let (last_idx, last_act) = dock.hit_test(0.95, 0.5).expect("should hit Exit button");
         assert_eq!(last_idx, DEFAULT_BUTTONS.len() - 1);
         assert_eq!(last_act, DockAction::CleanExit);
 
-        // Hover triggers dirty flag only when changed.
         let first_render = dock.render_if_dirty();
         assert!(first_render.is_some());
         assert!(dock.render_if_dirty().is_none());
@@ -626,8 +834,6 @@ mod tests {
         assert_eq!(seq, 1);
         assert_eq!(pixels.len(), (w * h * 4) as usize);
 
-        // Rounded outer corner pixel at (0, 0) should be transparent (alpha 0),
-        // while center glass pixel should be translucent (alpha ~ 198..230).
         assert_eq!(pixels[3], 0);
         let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
         assert!(pixels[center_idx + 3] >= 180 && pixels[center_idx + 3] <= 245);

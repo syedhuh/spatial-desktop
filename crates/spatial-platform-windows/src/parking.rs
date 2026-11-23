@@ -268,20 +268,35 @@ pub fn park_window_hwnd(
         return Ok(false);
     };
     let h = HWND(hwnd);
-    if unsafe { IsZoomed(h).as_bool() } {
+    let was_zoomed = unsafe { IsZoomed(h).as_bool() };
+    if was_zoomed {
         unsafe {
             let _ = ShowWindow(h, SW_RESTORE);
         }
     }
+
+    let (flags, w, height) = match (was_zoomed, target) {
+        (true, ActiveParkingTarget::VirtualDisplay(mon)) => {
+            let fit_w = (mon.work_rect[2] - mon.work_rect[0])
+                .min(win_size[0] as i32)
+                .max(640);
+            let fit_h = (mon.work_rect[3] - mon.work_rect[1])
+                .min(win_size[1] as i32)
+                .max(400);
+            (SWP_NOZORDER | SWP_NOACTIVATE, fit_w, fit_h)
+        }
+        _ => (SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE, 0, 0),
+    };
+
     unsafe {
         SetWindowPos(
             h,
             HWND::default(),
             x,
             y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            w,
+            height,
+            flags,
         )
     }
     .map_err(|e| format!("SetWindowPos(park HWND={hwnd}): {e}"))?;

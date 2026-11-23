@@ -136,6 +136,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let is_focused = clamp(panel.style_state.x, 0.0, 1.0);
     let is_hovered = clamp(panel.style_state.y, 0.0, 1.0);
+    // Gate outer chrome lines by texture alpha so shaped translucent surfaces (e.g. the 3D Dock capsule)
+    // do not draw a floating rectangular frame around their transparent outer padding.
+    let content_mask = smoothstep(0.05, 0.25, c_sample.a);
 
     // Subtle crisp rim border around the window perimeter.
     let border_w = max(panel.metrics.w, 0.002);
@@ -147,7 +150,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     );
     let border_color = mix(border_base, vec3<f32>(0.22, 0.78, 1.0), is_hovered);
     let border_alpha = mix(0.45, 0.92, max(is_focused, is_hovered));
-    rgb = mix(rgb, border_color, border_mask * border_alpha);
+    rgb = mix(rgb, border_color, border_mask * border_alpha * content_mask);
 
     // Subtle top grab-bar accent pill along the upper bezel edge.
     let grab_pill = (1.0 - smoothstep(0.004, 0.010, in.uv.y))
@@ -157,7 +160,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         vec3<f32>(0.30, 0.80, 1.0),
         max(is_focused * 0.75, is_hovered),
     );
-    rgb = mix(rgb, grab_color, grab_pill * mix(0.35, 0.88, max(is_focused, is_hovered)));
+    rgb = mix(
+        rgb,
+        grab_color,
+        grab_pill * mix(0.35, 0.88, max(is_focused, is_hovered)) * content_mask,
+    );
 
     let edge_alpha = 1.0 - smoothstep(-0.002, 0.001, d_edge);
     var final_col = vec4<f32>(rgb, edge_alpha * c_sample.a);

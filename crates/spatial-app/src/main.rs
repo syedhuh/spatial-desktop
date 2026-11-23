@@ -17,10 +17,10 @@ use spatial_input::{GestureConfig, InputDisambiguator, ModifiersState, PointerAc
 use spatial_platform_mock::MockPlatform;
 #[cfg(windows)]
 use spatial_platform_windows::{
-    default_journal_path, disable_virtual_display, enable_virtual_display,
-    open_windows_start_menu, restore_all_from_journal, run_watchdog_until_parent_exits,
-    GlobalHotkey, GlobalHotkeyPoller, InputRoutingPreference, ParkingPreference, WindowsPlatform,
-    WindowsPlatformConfig,
+    collapse_to_primary_display, default_journal_path, disable_virtual_display,
+    enable_virtual_display, extend_to_virtual_display, open_windows_start_menu,
+    restore_all_from_journal, run_watchdog_until_parent_exits, GlobalHotkey, GlobalHotkeyPoller,
+    InputRoutingPreference, ParkingPreference, WindowsPlatform, WindowsPlatformConfig,
 };
 use spatial_renderer::{RenderPanelInput, SpatialRenderer};
 use spatial_ui::{DockAction, SpatialDock, DOCK_SURFACE_ID};
@@ -65,6 +65,8 @@ struct LaunchArgs {
     #[cfg(windows)]
     auto_vdd: bool,
     #[cfg(windows)]
+    no_auto_extend: bool,
+    #[cfg(windows)]
     recover_only: bool,
     #[cfg(windows)]
     watchdog_pid: Option<u32>,
@@ -72,6 +74,8 @@ struct LaunchArgs {
     watchdog_journal: Option<PathBuf>,
     #[cfg(windows)]
     watchdog_vdd_id: Option<String>,
+    #[cfg(windows)]
+    watchdog_collapse_display: bool,
 }
 
 impl Default for LaunchArgs {
@@ -90,6 +94,8 @@ impl Default for LaunchArgs {
             #[cfg(windows)]
             auto_vdd: false,
             #[cfg(windows)]
+            no_auto_extend: false,
+            #[cfg(windows)]
             recover_only: false,
             #[cfg(windows)]
             watchdog_pid: None,
@@ -97,6 +103,8 @@ impl Default for LaunchArgs {
             watchdog_journal: None,
             #[cfg(windows)]
             watchdog_vdd_id: None,
+            #[cfg(windows)]
+            watchdog_collapse_display: false,
         }
     }
 }
@@ -159,6 +167,10 @@ impl LaunchArgs {
                     cfg.auto_vdd = true;
                 }
                 #[cfg(windows)]
+                "--no-auto-extend" => {
+                    cfg.no_auto_extend = true;
+                }
+                #[cfg(windows)]
                 "--recover" => {
                     cfg.recover_only = true;
                 }
@@ -181,6 +193,10 @@ impl LaunchArgs {
                     if let Some(val) = it.next() {
                         cfg.watchdog_vdd_id = Some(val);
                     }
+                }
+                #[cfg(windows)]
+                "--watchdog-collapse-display" => {
+                    cfg.watchdog_collapse_display = true;
                 }
                 _ => {}
             }
@@ -385,8 +401,12 @@ fn extract_native_hwnd(window: &Window) -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn spawn_watchdog_if_active(platform: &WindowsPlatform, auto_vdd_id: Option<&str>) {
-    if !platform.is_parking_active() && auto_vdd_id.is_none() {
+fn spawn_watchdog_if_active(
+    platform: &WindowsPlatform,
+    auto_vdd_id: Option<&str>,
+    auto_extended_display: bool,
+) {
+    if !platform.is_parking_active() && auto_vdd_id.is_none() && !auto_extended_display {
         return;
     }
     use std::os::windows::process::CommandExt;
@@ -405,6 +425,9 @@ fn spawn_watchdog_if_active(platform: &WindowsPlatform, auto_vdd_id: Option<&str
             cmd_args.push("--watchdog-vdd-id".to_string());
             cmd_args.push(vdd_id.to_string());
         }
+        if auto_extended_display {
+            cmd_args.push("--watchdog-collapse-display".to_string());
+        }
         if let Err(err) = std::process::Command::new(exe)
             .args(&cmd_args)
             .creation_flags(CREATE_NO_WINDOW)
@@ -420,6 +443,7 @@ fn build_platform(
     window: &Window,
     renderer: &SpatialRenderer,
     #[cfg(windows)] auto_vdd_id: Option<&str>,
+    #[cfg(windows)] auto_extended_display: bool,
 ) -> ActivePlatform {
     #[cfg(windows)]
     if !args.use_mock {
@@ -435,7 +459,7 @@ fn build_platform(
         };
         match WindowsPlatform::new(cfg) {
             Ok(win_platform) => {
-                spawn_watchdog_if_active(&win_platform, auto_vdd_id);
+                spawn_watchdog_if_active(&win_platform, auto_vdd_id, auto_extended_display);
                 return ActivePlatform::Windows(win_platform);
             }
             Err(err) => {
@@ -460,6 +484,9 @@ fn main() {
         if let Some(parent_pid) = args.watchdog_pid {
             let journal = args.watchdog_journal.unwrap_or_else(default_journal_path);
             let _ = run_watchdog_until_parent_exits(parent_pid, &journal);
+            if args.watchdog_collapse_display {
+                let _ = collapse_to_primary_display();
+            }
             if let Some(ref vdd_id) = args.watchdog_vdd_id {
                 let _ = disable_virtual_display(vdd_id);
             }
@@ -489,6 +516,30 @@ fn main() {
         None
     };
 
+    #[cfg(windows)]
+    let auto_extended_display = if !args.use_mock
+        && !args.no_auto_extend
+        && matches!(
+            args.parking,
+            ParkingPreference::Auto | ParkingPreference::VirtualDisplayOnly
+        ) {
+        match extend_to_virtual_display() {
+            Ok(true) => {
+                println!(
+                    "[VDD] Auto-extended Windows display to Virtual Display Monitor 2 (will collapse on exit)"
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(err) => {
+                eprintln!("[VDD] Warning: auto-extend failed ({err}); continuing");
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     let event_loop = EventLoop::new().expect("failed to create winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
 
@@ -497,6 +548,8 @@ fn main() {
         runtime: None,
         #[cfg(windows)]
         auto_enabled_vdd,
+        #[cfg(windows)]
+        auto_extended_display,
     };
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("[spatial-app] event loop error: {err}");
@@ -539,6 +592,7 @@ impl AppRuntime {
         window: Arc<Window>,
         args: &LaunchArgs,
         #[cfg(windows)] auto_vdd_id: Option<&str>,
+        #[cfg(windows)] auto_extended_display: bool,
     ) -> Self {
         let renderer = SpatialRenderer::new(&window, args.backend)
             .expect("failed to initialize wgpu SpatialRenderer");
@@ -551,6 +605,8 @@ impl AppRuntime {
             &renderer,
             #[cfg(windows)]
             auto_vdd_id,
+            #[cfg(windows)]
+            auto_extended_display,
         );
 
         for ev in platform.poll_window_events() {
@@ -746,9 +802,18 @@ impl AppRuntime {
         let params = self.camera.projection_params(aspect);
         self.wm.update_focus_tiers(self.camera.yaw_rad(), params.hfov_rad);
 
+        let hovered_id = self.current_hover.map(|h| h.surface_hit.window_id);
         for win in self.wm.windows() {
             let id = win.metadata.id;
-            let desired_fps = win.focus_tier.recommended_capture_fps();
+            let desired_fps = if Some(id) == hovered_id
+                && win.focus_tier == WindowFocusTier::PeripheralVisible
+            {
+                60
+            } else if win.focus_tier == WindowFocusTier::PeripheralVisible {
+                win.focus_tier.recommended_capture_fps().max(30)
+            } else {
+                win.focus_tier.recommended_capture_fps()
+            };
             if self.last_throttled_fps.get(&id).copied() != Some(desired_fps) {
                 let _ = self.platform.set_capture_throttle(id, desired_fps);
                 self.last_throttled_fps.insert(id, desired_fps);
@@ -1444,6 +1509,8 @@ struct SpatialDesktopApp {
     runtime: Option<AppRuntime>,
     #[cfg(windows)]
     auto_enabled_vdd: Option<String>,
+    #[cfg(windows)]
+    auto_extended_display: bool,
 }
 
 #[cfg(windows)]
@@ -1525,6 +1592,8 @@ impl ApplicationHandler for SpatialDesktopApp {
             &self.args,
             #[cfg(windows)]
             self.auto_enabled_vdd.as_deref(),
+            #[cfg(windows)]
+            self.auto_extended_display,
         ));
     }
 
@@ -1662,6 +1731,15 @@ impl ApplicationHandler for SpatialDesktopApp {
             // Release all imported Vulkan/DX12 shared resources before WGC drops NT handles.
             renderer.shutdown();
             drop(platform);
+        }
+        #[cfg(windows)]
+        if self.auto_extended_display {
+            if let Err(err) = collapse_to_primary_display() {
+                eprintln!("[VDD] Warning: could not collapse Virtual Display ({err})");
+            } else {
+                println!("[VDD] Collapsed back to Primary Display (PC screen only)");
+            }
+            self.auto_extended_display = false;
         }
         #[cfg(windows)]
         if let Some(vdd_id) = self.auto_enabled_vdd.take() {
