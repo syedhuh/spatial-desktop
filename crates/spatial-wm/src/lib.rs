@@ -11,7 +11,7 @@ pub use raycast::{
 pub use spatial_core::{
     OsWindowLifecycleEvent, OsWindowMetadata, Ray3D, SpatialWindowPose, WindowFocusTier,
     WindowSurfaceHit, WindowSurfaceId, WorkspaceLayoutMode, DEFAULT_CURVATURE, DEFAULT_RADIUS_M,
-    MAX_RADIUS_M, MIN_RADIUS_M,
+    MAX_RADIUS_M, MAX_TILT_RAD, MIN_RADIUS_M,
 };
 
 const DEFAULT_CAS_STRENGTH: f32 = 0.55;
@@ -238,13 +238,13 @@ impl SpatialWindowManager {
 
         match preset {
             LayoutPreset::Free3d => {
-                // Multi-depth, staggered-elevation 3D studio arrangement with flat/tilted side panels.
+                // Aligned multi-depth, staggered-elevation 3D studio arrangement.
                 const SLOTS: [(f32, f32, f32, f32, f32, f32); 4] = [
                     // (az_deg, el_deg, radius_m, yaw_tilt_deg, pitch_tilt_deg, curvature)
-                    (0.0, -2.0, 1.05, 0.0, 3.0, 0.25),
-                    (-36.0, 10.0, 1.48, 12.0, -6.0, 0.0),
-                    (38.0, -5.0, 1.38, -14.0, 4.0, 0.0),
-                    (68.0, 11.0, 1.65, -16.0, -5.0, 0.0),
+                    (0.0, -2.0, 1.05, 0.0, 0.0, 0.25),
+                    (-36.0, 10.0, 1.48, 0.0, 0.0, 0.0),
+                    (38.0, -5.0, 1.38, 0.0, 0.0, 0.0),
+                    (68.0, 11.0, 1.65, 0.0, 0.0, 0.0),
                 ];
                 for (i, win) in self.windows.iter_mut().enumerate() {
                     let (az_deg, el_deg, radius_m, yaw_tilt_deg, pitch_tilt_deg, curv) =
@@ -258,8 +258,8 @@ impl SpatialWindowManager {
                                 sign * (58.0 + 28.0 * ring),
                                 if extra % 2 == 0 { 8.0 } else { -8.0 },
                                 1.55 + 0.12 * ring,
-                                -sign * 14.0,
-                                if extra % 2 == 0 { -4.0 } else { 4.0 },
+                                0.0,
+                                0.0,
                                 0.0,
                             )
                         };
@@ -356,6 +356,31 @@ impl SpatialWindowManager {
             win.pose.elevation_rad += d_elevation_rad;
             win.pose = win.pose.clamped();
         }
+    }
+
+    /// Adjusts a window's local yaw (turn left/right) and pitch (tilt up/down) in radians,
+    /// clamped to `[-MAX_TILT_RAD, MAX_TILT_RAD]`. Returns the clamped `(yaw_rad, pitch_rad)`.
+    pub fn adjust_window_tilt(
+        &mut self,
+        id: WindowSurfaceId,
+        d_yaw_rad: f32,
+        d_pitch_rad: f32,
+    ) -> Option<(f32, f32)> {
+        let win = self.get_mut(id)?;
+        win.pose.local_yaw_tilt_rad += d_yaw_rad;
+        win.pose.local_pitch_tilt_rad += d_pitch_rad;
+        win.pose = win.pose.clamped();
+        Some((win.pose.local_yaw_tilt_rad, win.pose.local_pitch_tilt_rad))
+    }
+
+    /// Resets a window's local yaw and pitch tilt back to `0.0` radians (straight camera-facing).
+    pub fn reset_window_tilt(&mut self, id: WindowSurfaceId) -> bool {
+        let Some(win) = self.get_mut(id) else {
+            return false;
+        };
+        win.pose.local_yaw_tilt_rad = 0.0;
+        win.pose.local_pitch_tilt_rad = 0.0;
+        true
     }
 
     /// Toggles a window between 3D spatial hosting and `Native2dPopOut` fallback.
@@ -621,12 +646,16 @@ mod tests {
         assert!((wm.windows()[0].pose.azimuth_rad.to_degrees() - (-28.0)).abs() < 1e-3);
         assert!((wm.windows()[1].pose.azimuth_rad.to_degrees() - 28.0).abs() < 1e-3);
 
-        // Switch to Free3d -> staggered multi-depth, elevation, tilt, and free drag still works.
+        // Switch to Free3d -> aligned multi-depth, staggered elevation, and free drag still works.
         wm.apply_layout_preset(LayoutPreset::Free3d);
         assert_eq!(wm.layout_preset(), LayoutPreset::Free3d);
         assert!((wm.windows()[0].pose.radius_m - 1.05).abs() < 1e-4);
         assert!((wm.windows()[1].pose.radius_m - 1.48).abs() < 1e-4);
         assert!((wm.windows()[1].pose.elevation_rad.to_degrees() - 10.0).abs() < 1e-3);
+        for win in wm.windows() {
+            assert!(win.pose.local_yaw_tilt_rad.abs() < 1e-6);
+            assert!(win.pose.local_pitch_tilt_rad.abs() < 1e-6);
+        }
         let free_az_before = wm.get(WindowSurfaceId(1)).unwrap().pose.azimuth_rad;
         wm.drag_window_spherical(WindowSurfaceId(1), 0.15, 0.10);
         assert!(
@@ -711,5 +740,29 @@ mod tests {
         assert_eq!(wm.toggle_native_2d_popout(WindowSurfaceId(2)), Some(false));
         assert!(wm.focus_window(WindowSurfaceId(2), 0.0, hfov));
         assert_eq!(wm.focused_id(), Some(WindowSurfaceId(2)));
+    }
+
+    #[test]
+    fn window_tilt_adjustment_clamping_and_reset() {
+        let mut wm = SpatialWindowManager::new();
+        wm.apply_lifecycle_event(OsWindowLifecycleEvent::Created(make_meta(1, "Tiltable")));
+        let id = WindowSurfaceId(1);
+
+        let initial = wm.get(id).unwrap().pose;
+        assert!((initial.local_yaw_tilt_rad - 0.0).abs() < 1e-6);
+        assert!((initial.local_pitch_tilt_rad - 0.0).abs() < 1e-6);
+
+        let (yaw, pitch) = wm.adjust_window_tilt(id, 0.10, -0.15).unwrap();
+        assert!((yaw - 0.10).abs() < 1e-6);
+        assert!((pitch - (-0.15)).abs() < 1e-6);
+
+        let (clamped_yaw, clamped_pitch) = wm.adjust_window_tilt(id, 5.0, -5.0).unwrap();
+        assert!((clamped_yaw - MAX_TILT_RAD).abs() < 1e-6);
+        assert!((clamped_pitch - (-MAX_TILT_RAD)).abs() < 1e-6);
+
+        assert!(wm.reset_window_tilt(id));
+        let reset = wm.get(id).unwrap().pose;
+        assert!((reset.local_yaw_tilt_rad - 0.0).abs() < 1e-6);
+        assert!((reset.local_pitch_tilt_rad - 0.0).abs() < 1e-6);
     }
 }

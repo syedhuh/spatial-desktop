@@ -17,7 +17,8 @@ use spatial_platform_mock::MockPlatform;
 #[cfg(windows)]
 use spatial_platform_windows::{
     default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
-    InputRoutingPreference, ParkingPreference, WindowsPlatform, WindowsPlatformConfig,
+    GlobalHotkey, GlobalHotkeyPoller, InputRoutingPreference, ParkingPreference, WindowsPlatform,
+    WindowsPlatformConfig,
 };
 use spatial_renderer::{RenderPanelInput, SpatialRenderer};
 use spatial_wm::{DetailedPanelHit, LayoutPreset, PanelHitRegion, SpatialWindowManager};
@@ -34,6 +35,10 @@ use winit::window::{Window, WindowAttributes, WindowId};
 const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0028;
 /// Window grab-bar drag sensitivity in radians per pixel.
 const GRAB_SENSITIVITY_RAD_PER_PX: f32 = 0.0022;
+/// Window local tilt sensitivity in radians per pixel during `Shift + Grab-Bar Drag`.
+const TILT_SENSITIVITY_RAD_PER_PX: f32 = 0.0030;
+/// Window local yaw/pitch step in degrees per `Ctrl + Alt + Arrow` keypress.
+const TILT_STEP_DEG: f32 = 5.0;
 /// Depth step per scroll wheel detent when `Alt + Scroll` is held.
 const DEPTH_STEP_PER_SCROLL_M: f32 = 0.08;
 /// Curvature step per scroll wheel detent when `Ctrl + Scroll` is held.
@@ -454,6 +459,10 @@ struct AppRuntime {
     invert_orbit_drag: bool,
     #[cfg(windows)]
     fallback_kb_passthrough: bool,
+    #[cfg(windows)]
+    own_hwnd: Option<isize>,
+    #[cfg(windows)]
+    hotkey_poller: GlobalHotkeyPoller,
     fps_ema: f32,
     frame_ms_ema: f32,
     start_instant: Instant,
@@ -526,19 +535,24 @@ impl AppRuntime {
             );
         }
         println!("Controls:");
-        println!("  [Right-Drag]       : Orbit camera (inverted by default; toggle with [I])");
-        println!("  [Right-Click]      : Context quick menu trigger (<= 4 px release)");
-        println!("  [Left-Click]       : Focus/click window client | Drag top bar | Click [X]");
-        println!("  [Scroll]           : Window scroll | Alt Depth | Ctrl Curve | RMB/Ctrl+Shift FOV");
-        println!("  [1 / 2 / 3]        : Rectilinear (68d) / Balanced (110d) / Wide Cockpit (150d)");
-        println!("  [P / Q / E]        : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D Studio");
-        println!("  [ [ / ] ]          : Cycle focused window backward / forward");
-        println!("  [C] / [S] / [M]    : Toggle CAS / Curvature (1.0 vs 0.6) / Auto-Return mode");
-        println!("  [N] / [Shift+N]    : Pop out focused window to 2D / Restore popped window to 3D");
-        println!("  [I] / [R]          : Toggle Invert Right-Drag / Recenter camera ([Alt+Space])");
-        println!("  [- / +] / [Esc]    : Adjust FOV / Exit");
+        println!("  [Right-Drag]           : Orbit camera (inverted by default; toggle with [Ctrl+Alt+I])");
+        println!("  [Right-Click]          : Route right-click to live window (or quick menu on empty space)");
+        println!("  [Left-Click]           : Focus/click window client | Drag top bar | Click [X]");
+        println!("  [Shift + Drag Top Bar] : Rotate / tilt window yaw & pitch smoothly");
+        println!("  [Scroll]               : Window scroll | Alt Depth | Ctrl Curve | RMB/Ctrl+Shift FOV");
+        println!("  [Ctrl+Alt+1 / 2 / 3]   : Rectilinear (68d) / Balanced (110d) / Wide Cockpit (150d)");
+        println!("  [Ctrl+Alt+P / Q / E]   : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D Studio");
+        println!("  [Ctrl+Alt+Arrows / 0]  : Rotate hovered/focused window (±5 deg) / Reset rotation");
+        println!("  [Ctrl+Alt+[ / ]]       : Cycle focused window backward / forward");
+        println!("  [Ctrl+Alt+C / S / M]   : Toggle CAS / Curvature (1.0 vs 0.6) / Auto-Return mode");
+        println!("  [Ctrl+Alt+N / Shift+N] : Pop out focused window to 2D / Restore popped window to 3D");
+        println!("  [Ctrl+Alt+I / R]       : Toggle Invert Right-Drag / Recenter camera ([Ctrl+Alt+Space])");
+        println!("  [Ctrl+Alt+- / +]       : Adjust FOV ([Ctrl+Alt+F11] fallback key mode)");
+        println!("  [Ctrl+Alt+Esc / F12]   : Clean Exit (global — works even while focused on an app)");
         println!("========================================================================");
 
+        #[cfg(windows)]
+        let own_hwnd = extract_native_hwnd(&window);
         let now = Instant::now();
         let runtime = Self {
             window,
@@ -557,6 +571,10 @@ impl AppRuntime {
             invert_orbit_drag: true,
             #[cfg(windows)]
             fallback_kb_passthrough: false,
+            #[cfg(windows)]
+            own_hwnd,
+            #[cfg(windows)]
+            hotkey_poller: GlobalHotkeyPoller::new(),
             fps_ema: 60.0,
             frame_ms_ema: 16.7,
             start_instant: now,
@@ -740,11 +758,19 @@ impl AppRuntime {
                 }
                 PointerAction::UpdateWindowGrab { dx_px, dy_px } => {
                     if let Some(id) = self.grabbed_window {
-                        self.wm.drag_window_spherical(
-                            id,
-                            dx_px * GRAB_SENSITIVITY_RAD_PER_PX,
-                            -dy_px * GRAB_SENSITIVITY_RAD_PER_PX,
-                        );
+                        if self.input.modifiers().shift {
+                            self.wm.adjust_window_tilt(
+                                id,
+                                -dx_px * TILT_SENSITIVITY_RAD_PER_PX,
+                                dy_px * TILT_SENSITIVITY_RAD_PER_PX,
+                            );
+                        } else {
+                            self.wm.drag_window_spherical(
+                                id,
+                                dx_px * GRAB_SENSITIVITY_RAD_PER_PX,
+                                -dy_px * GRAB_SENSITIVITY_RAD_PER_PX,
+                            );
+                        }
                     }
                 }
                 PointerAction::EndWindowGrab => {
@@ -754,15 +780,101 @@ impl AppRuntime {
         }
     }
 
-    fn handle_key(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) {
+    fn poll_global_hotkeys(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        #[cfg(windows)]
+        {
+            if !self.platform.is_windows_live() {
+                return false;
+            }
+            let (mods, events) = self.hotkey_poller.poll(self.own_hwnd);
+            self.input.set_modifiers(ModifiersState {
+                alt: mods.alt,
+                ctrl: mods.ctrl,
+                shift: mods.shift,
+            });
+
+            for ev in events {
+                let code = match ev.hotkey {
+                    GlobalHotkey::Exit => KeyCode::Escape,
+                    GlobalHotkey::ToggleFallbackKeyboard => KeyCode::F11,
+                    GlobalHotkey::PresetRectilinear => KeyCode::Digit1,
+                    GlobalHotkey::PresetBalancedPanini => KeyCode::Digit2,
+                    GlobalHotkey::PresetWideCockpit => KeyCode::Digit3,
+                    GlobalHotkey::LayoutCockpit => KeyCode::KeyP,
+                    GlobalHotkey::LayoutSideBySide => KeyCode::KeyQ,
+                    GlobalHotkey::LayoutFree3d => KeyCode::KeyE,
+                    GlobalHotkey::TiltLeft => KeyCode::ArrowLeft,
+                    GlobalHotkey::TiltRight => KeyCode::ArrowRight,
+                    GlobalHotkey::TiltUp => KeyCode::ArrowUp,
+                    GlobalHotkey::TiltDown => KeyCode::ArrowDown,
+                    GlobalHotkey::ResetTilt => KeyCode::Digit0,
+                    GlobalHotkey::ToggleCas => KeyCode::KeyC,
+                    GlobalHotkey::ToggleCurvature => KeyCode::KeyS,
+                    GlobalHotkey::CycleAutoReturn => KeyCode::KeyM,
+                    GlobalHotkey::FocusPrev => KeyCode::BracketLeft,
+                    GlobalHotkey::FocusNext => KeyCode::BracketRight,
+                    GlobalHotkey::PopOutToggle => KeyCode::KeyN,
+                    GlobalHotkey::ToggleInvertOrbit => KeyCode::KeyI,
+                    GlobalHotkey::Recenter => KeyCode::KeyR,
+                    GlobalHotkey::FovIncrease => KeyCode::Equal,
+                    GlobalHotkey::FovDecrease => KeyCode::Minus,
+                };
+                self.handle_key_with_mods(
+                    code,
+                    ModifiersState {
+                        ctrl: true,
+                        alt: true,
+                        shift: ev.shift,
+                    },
+                    event_loop,
+                );
+                if ev.hotkey == GlobalHotkey::Exit {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = event_loop;
+        false
+    }
+
+    fn handle_key_with_mods(
+        &mut self,
+        code: KeyCode,
+        mods: ModifiersState,
+        event_loop: &ActiveEventLoop,
+    ) {
         let size = self.window.inner_size();
         let aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
         let hfov = self.camera.projection_params(aspect).hfov_rad;
-        let mods = self.input.modifiers();
+
+        // Keep Alt+Space as a quick one-hand camera recenter shortcut.
+        if mods.alt && !mods.ctrl && code == KeyCode::Space {
+            self.camera.recenter();
+            println!("[Camera] Alt+Space Recentered");
+            return;
+        }
+
+        // Gate all Spatial Desktop keyboard controls behind Ctrl+Alt so typing into focused
+        // live windows never accidentally triggers cockpit shortcuts.
+        if !(mods.ctrl && mods.alt) {
+            return;
+        }
 
         match code {
-            KeyCode::Escape => {
+            KeyCode::Escape | KeyCode::F12 => {
+                println!("[App] Clean exit requested — shutting down and restoring hosted windows...");
                 event_loop.exit();
+            }
+            #[cfg(windows)]
+            KeyCode::F11 => {
+                if self.platform.is_windows_live() {
+                    self.fallback_kb_passthrough = !self.fallback_kb_passthrough;
+                    println!(
+                        "[Input] Fallback PostMessage keyboard passthrough -> {}",
+                        if self.fallback_kb_passthrough { "ON" } else { "OFF" }
+                    );
+                }
             }
             KeyCode::Digit1 => {
                 self.camera.apply_preset(ProjectionPreset::Rectilinear);
@@ -786,7 +898,46 @@ impl AppRuntime {
             }
             KeyCode::KeyE => {
                 self.wm.apply_layout_preset(LayoutPreset::Free3d);
-                println!("[WM] Layout -> Free 3D");
+                println!("[WM] Layout -> Free 3D (Aligned)");
+            }
+            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                self.refresh_hover();
+                if let Some(id) = self
+                    .current_hover
+                    .map(|h| h.surface_hit.window_id)
+                    .or_else(|| self.wm.focused_id())
+                {
+                    let step = TILT_STEP_DEG.to_radians();
+                    let (d_yaw, d_pitch) = match code {
+                        KeyCode::ArrowLeft => (step, 0.0),
+                        KeyCode::ArrowRight => (-step, 0.0),
+                        KeyCode::ArrowUp => (0.0, -step),
+                        KeyCode::ArrowDown => (0.0, step),
+                        _ => (0.0, 0.0),
+                    };
+                    if let Some((yaw_rad, pitch_rad)) =
+                        self.wm.adjust_window_tilt(id, d_yaw, d_pitch)
+                    {
+                        println!(
+                            "[WM] Tilt {:?} -> yaw {:.1} deg, pitch {:.1} deg",
+                            id,
+                            yaw_rad.to_degrees(),
+                            pitch_rad.to_degrees()
+                        );
+                    }
+                }
+            }
+            KeyCode::Digit0 | KeyCode::Backspace => {
+                self.refresh_hover();
+                if let Some(id) = self
+                    .current_hover
+                    .map(|h| h.surface_hit.window_id)
+                    .or_else(|| self.wm.focused_id())
+                {
+                    if self.wm.reset_window_tilt(id) {
+                        println!("[WM] Reset tilt -> {:?} (0.0 deg)", id);
+                    }
+                }
             }
             KeyCode::KeyC => {
                 self.show_cas = !self.show_cas;
@@ -842,7 +993,7 @@ impl AppRuntime {
                         if popped {
                             self.popped_out_windows.push(id);
                             println!(
-                                "[WM] Window {:?} popped to Native 2D (press [N] again or [Shift+N] to restore to 3D)",
+                                "[WM] Window {:?} popped to Native 2D (press [Ctrl+Alt+N] again or [Ctrl+Alt+Shift+N] to restore to 3D)",
                                 id
                             );
                         }
@@ -866,13 +1017,9 @@ impl AppRuntime {
                     if self.invert_orbit_drag { "ON" } else { "OFF" }
                 );
             }
-            KeyCode::KeyR => {
+            KeyCode::KeyR | KeyCode::Space => {
                 self.camera.recenter();
                 println!("[Camera] Recentered");
-            }
-            KeyCode::Space if mods.alt => {
-                self.camera.recenter();
-                println!("[Camera] Alt+Space Recentered");
             }
             KeyCode::Equal | KeyCode::NumpadAdd => {
                 self.camera.adjust_fov_deg(5.0);
@@ -1179,19 +1326,11 @@ impl ApplicationHandler for SpatialDesktopApp {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
                     #[cfg(windows)]
-                    {
-                        if pressed && code == KeyCode::F12 && rt.platform.is_windows_live() {
-                            rt.fallback_kb_passthrough = !rt.fallback_kb_passthrough;
-                            println!(
-                                "[Input] Fallback PostMessage keyboard passthrough -> {}",
-                                if rt.fallback_kb_passthrough { "ON" } else { "OFF" }
-                            );
-                            return;
-                        }
+                    if rt.platform.is_windows_live() {
+                        let mods = rt.input.modifiers();
                         if rt.fallback_kb_passthrough
-                            && rt.platform.is_windows_live()
                             && !rt.platform.is_parking_active()
-                            && !rt.input.modifiers().alt
+                            && !(mods.ctrl && mods.alt)
                         {
                             if let Some(focused_id) = rt.wm.focused_id() {
                                 if let Some((vk, scancode)) = keycode_to_win32_vk(code) {
@@ -1204,16 +1343,20 @@ impl ApplicationHandler for SpatialDesktopApp {
                                         txt,
                                     );
                                 }
-                                return;
                             }
                         }
+                        return;
                     }
                     if pressed {
-                        rt.handle_key(code, event_loop);
+                        let mods = rt.input.modifiers();
+                        rt.handle_key_with_mods(code, mods, event_loop);
                     }
                 }
             }
             WindowEvent::RedrawRequested => {
+                if rt.poll_global_hotkeys(event_loop) {
+                    return;
+                }
                 rt.render_tick();
             }
             _ => {}

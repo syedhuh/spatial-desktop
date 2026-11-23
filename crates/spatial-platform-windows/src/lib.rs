@@ -5,6 +5,8 @@ pub mod capture;
 #[cfg(windows)]
 pub mod hooks;
 #[cfg(windows)]
+pub mod hotkeys;
+#[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
 pub mod journal;
@@ -19,6 +21,8 @@ pub use spatial_core::{
     ExternalGpuTexture, OsInputRouter, OsWindowController, WindowCaptureProvider,
 };
 
+#[cfg(windows)]
+pub use hotkeys::{GlobalHotkey, GlobalHotkeyEvent, GlobalHotkeyPoller, GlobalModifiers};
 #[cfg(windows)]
 pub use input::InputRoutingPreference;
 #[cfg(windows)]
