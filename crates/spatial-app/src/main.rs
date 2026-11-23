@@ -17,7 +17,7 @@ use spatial_platform_mock::MockPlatform;
 #[cfg(windows)]
 use spatial_platform_windows::{
     default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
-    ParkingPreference, WindowsPlatform, WindowsPlatformConfig,
+    InputRoutingPreference, ParkingPreference, WindowsPlatform, WindowsPlatformConfig,
 };
 use spatial_renderer::{RenderPanelInput, SpatialRenderer};
 use spatial_wm::{DetailedPanelHit, LayoutPreset, PanelHitRegion, SpatialWindowManager};
@@ -50,6 +50,8 @@ struct LaunchArgs {
     #[cfg(windows)]
     parking: ParkingPreference,
     #[cfg(windows)]
+    input_mode: InputRoutingPreference,
+    #[cfg(windows)]
     recover_only: bool,
     #[cfg(windows)]
     watchdog_pid: Option<u32>,
@@ -66,6 +68,8 @@ impl Default for LaunchArgs {
             title_filter: None,
             #[cfg(windows)]
             parking: ParkingPreference::Auto,
+            #[cfg(windows)]
+            input_mode: InputRoutingPreference::Auto,
             #[cfg(windows)]
             recover_only: false,
             #[cfg(windows)]
@@ -117,6 +121,16 @@ impl LaunchArgs {
                     }
                 }
                 #[cfg(windows)]
+                "--input-mode" => {
+                    if let Some(val) = it.next() {
+                        cfg.input_mode = match val.to_ascii_lowercase().as_str() {
+                            "post" | "postmessage" => InputRoutingPreference::PostMessageOnly,
+                            "sendinput" | "send" => InputRoutingPreference::SendInputOnly,
+                            _ => InputRoutingPreference::Auto,
+                        };
+                    }
+                }
+                #[cfg(windows)]
                 "--recover" => {
                     cfg.recover_only = true;
                 }
@@ -153,6 +167,33 @@ impl ActivePlatform {
             Self::Mock(_) => "MOCK",
             #[cfg(windows)]
             Self::Windows(_) => "WIN-LIVE",
+        }
+    }
+
+    #[cfg(windows)]
+    fn is_windows_live(&self) -> bool {
+        matches!(self, Self::Windows(_))
+    }
+
+    #[cfg(windows)]
+    fn is_parking_active(&self) -> bool {
+        match self {
+            Self::Mock(_) => false,
+            Self::Windows(p) => p.is_parking_active(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn forward_fallback_key(
+        &mut self,
+        id: WindowSurfaceId,
+        vk: u16,
+        scancode: u16,
+        pressed: bool,
+        text: Option<&str>,
+    ) {
+        if let Self::Windows(p) = self {
+            p.forward_fallback_key(id, vk, scancode, pressed, text);
         }
     }
 
@@ -344,6 +385,7 @@ fn build_platform(args: &LaunchArgs, window: &Window, renderer: &SpatialRenderer
             title_filter: args.title_filter.clone(),
             max_windows: args.max_windows,
             parking_preference: args.parking,
+            input_preference: args.input_mode,
             journal_path: None,
         };
         match WindowsPlatform::new(cfg) {
@@ -410,6 +452,8 @@ struct AppRuntime {
     show_cas: bool,
     gentle_arc_mode: bool,
     invert_orbit_drag: bool,
+    #[cfg(windows)]
+    fallback_kb_passthrough: bool,
     fps_ema: f32,
     frame_ms_ema: f32,
     start_instant: Instant,
@@ -453,7 +497,7 @@ impl AppRuntime {
 
         println!("========================================================================");
         println!(
-            "Spatial Desktop — {} Mode (P4-02 VDD/Off-Viewport Hosting + Zero-Copy WGC)",
+            "Spatial Desktop — {} Mode (P4-03 Live Input + P4-02 Parking + P4-01 WGC)",
             platform.mode_badge()
         );
         println!(
@@ -464,10 +508,11 @@ impl AppRuntime {
         #[cfg(windows)]
         if let ActivePlatform::Windows(ref win_p) = platform {
             println!("  Parking      : {}", win_p.parking_summary());
+            println!("  Input Router : {}", win_p.input_routing_summary());
             println!("  Journal      : {}", win_p.journal_path().display());
         }
         println!(
-            "  Windows      : {} window(s) (CLI: --windows | --mock | --parking auto|vdd|offscreen|none | --recover)",
+            "  Windows      : {} window(s) (CLI: --windows | --mock | --parking auto|vdd|offscreen|none | --input-mode auto|post|sendinput)",
             wm.windows().len()
         );
         for (i, w) in wm.windows().iter().enumerate() {
@@ -510,6 +555,8 @@ impl AppRuntime {
             show_cas: true,
             gentle_arc_mode: false,
             invert_orbit_drag: true,
+            #[cfg(windows)]
+            fallback_kb_passthrough: false,
             fps_ema: 60.0,
             frame_ms_ema: 16.7,
             start_instant: now,
@@ -550,18 +597,55 @@ impl AppRuntime {
             match action {
                 PointerAction::None => {}
                 PointerAction::OpenQuickMenu { cursor } => {
-                    let hovered = self
-                        .current_hover
-                        .map(|h| format!("{:?}", h.surface_hit.window_id))
-                        .unwrap_or_else(|| "None".to_string());
-                    println!(
-                        "[QuickMenu] Triggered at ({:.1}, {:.1}) over window {}",
-                        cursor[0], cursor[1], hovered
-                    );
+                    self.refresh_hover();
+                    let routed_native_right_click = {
+                        #[cfg(windows)]
+                        {
+                            matches!(self.platform, ActivePlatform::Windows(_))
+                                && self.current_hover.is_some_and(|h| {
+                                    h.region == PanelHitRegion::ClientArea
+                                        || h.region == PanelHitRegion::ResizeEdge
+                                })
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            false
+                        }
+                    };
+                    if routed_native_right_click {
+                        if let Some(hit) = self.current_hover {
+                            let size = self.window.inner_size();
+                            let aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
+                            let hfov = self.camera.projection_params(aspect).hfov_rad;
+                            let win_id = hit.surface_hit.window_id;
+                            self.wm.focus_window(win_id, self.camera.yaw_rad(), hfov);
+                            let _ = self.platform.activate_window_focus(win_id);
+                            let _ = self.platform.route_pointer_button(
+                                hit.surface_hit,
+                                MouseButton::Right,
+                                true,
+                            );
+                            let _ = self.platform.route_pointer_button(
+                                hit.surface_hit,
+                                MouseButton::Right,
+                                false,
+                            );
+                        }
+                    } else {
+                        let hovered = self
+                            .current_hover
+                            .map(|h| format!("{:?}", h.surface_hit.window_id))
+                            .unwrap_or_else(|| "None".to_string());
+                        println!(
+                            "[QuickMenu] Triggered at ({:.1}, {:.1}) over window {}",
+                            cursor[0], cursor[1], hovered
+                        );
+                    }
                 }
                 PointerAction::BeginOrbit => {
                     self.camera.set_dragging(true);
                     self.platform.set_camera_orbit_cursor_lock(true);
+                    self.window.set_cursor_visible(false);
                 }
                 PointerAction::UpdateOrbit { dx_px, dy_px } => {
                     let sign = if self.invert_orbit_drag { -1.0 } else { 1.0 };
@@ -574,6 +658,7 @@ impl AppRuntime {
                 PointerAction::EndOrbit => {
                     self.camera.set_dragging(false);
                     self.platform.set_camera_orbit_cursor_lock(false);
+                    self.window.set_cursor_visible(true);
                 }
                 PointerAction::PassMove => {
                     self.refresh_hover();
@@ -651,7 +736,6 @@ impl AppRuntime {
                         let aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
                         let hfov = self.camera.projection_params(aspect).hfov_rad;
                         self.wm.focus_window(win_id, self.camera.yaw_rad(), hfov);
-                        let _ = self.platform.activate_window_focus(win_id);
                     }
                 }
                 PointerAction::UpdateWindowGrab { dx_px, dy_px } => {
@@ -956,6 +1040,64 @@ struct SpatialDesktopApp {
     runtime: Option<AppRuntime>,
 }
 
+#[cfg(windows)]
+fn keycode_to_win32_vk(code: KeyCode) -> Option<(u16, u16)> {
+    let vk: u16 = match code {
+        KeyCode::Backspace => 0x08,
+        KeyCode::Tab => 0x09,
+        KeyCode::Enter | KeyCode::NumpadEnter => 0x0D,
+        KeyCode::Space => 0x20,
+        KeyCode::Escape => 0x1B,
+        KeyCode::Delete => 0x2E,
+        KeyCode::Home => 0x24,
+        KeyCode::End => 0x23,
+        KeyCode::PageUp => 0x21,
+        KeyCode::PageDown => 0x22,
+        KeyCode::ArrowLeft => 0x25,
+        KeyCode::ArrowUp => 0x26,
+        KeyCode::ArrowRight => 0x27,
+        KeyCode::ArrowDown => 0x28,
+        KeyCode::Digit0 => 0x30,
+        KeyCode::Digit1 => 0x31,
+        KeyCode::Digit2 => 0x32,
+        KeyCode::Digit3 => 0x33,
+        KeyCode::Digit4 => 0x34,
+        KeyCode::Digit5 => 0x35,
+        KeyCode::Digit6 => 0x36,
+        KeyCode::Digit7 => 0x37,
+        KeyCode::Digit8 => 0x38,
+        KeyCode::Digit9 => 0x39,
+        KeyCode::KeyA => 0x41,
+        KeyCode::KeyB => 0x42,
+        KeyCode::KeyC => 0x43,
+        KeyCode::KeyD => 0x44,
+        KeyCode::KeyE => 0x45,
+        KeyCode::KeyF => 0x46,
+        KeyCode::KeyG => 0x47,
+        KeyCode::KeyH => 0x48,
+        KeyCode::KeyI => 0x49,
+        KeyCode::KeyJ => 0x4A,
+        KeyCode::KeyK => 0x4B,
+        KeyCode::KeyL => 0x4C,
+        KeyCode::KeyM => 0x4D,
+        KeyCode::KeyN => 0x4E,
+        KeyCode::KeyO => 0x4F,
+        KeyCode::KeyP => 0x50,
+        KeyCode::KeyQ => 0x51,
+        KeyCode::KeyR => 0x52,
+        KeyCode::KeyS => 0x53,
+        KeyCode::KeyT => 0x54,
+        KeyCode::KeyU => 0x55,
+        KeyCode::KeyV => 0x56,
+        KeyCode::KeyW => 0x57,
+        KeyCode::KeyX => 0x58,
+        KeyCode::KeyY => 0x59,
+        KeyCode::KeyZ => 0x5A,
+        _ => return None,
+    };
+    Some((vk, 0))
+}
+
 impl ApplicationHandler for SpatialDesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.runtime.is_some() {
@@ -1033,9 +1175,42 @@ impl ApplicationHandler for SpatialDesktopApp {
                 let action = rt.input.on_scroll(dx, dy);
                 rt.handle_pointer_actions(vec![action]);
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    rt.handle_key(code, event_loop);
+                    let pressed = event.state == ElementState::Pressed;
+                    #[cfg(windows)]
+                    {
+                        if pressed && code == KeyCode::F12 && rt.platform.is_windows_live() {
+                            rt.fallback_kb_passthrough = !rt.fallback_kb_passthrough;
+                            println!(
+                                "[Input] Fallback PostMessage keyboard passthrough -> {}",
+                                if rt.fallback_kb_passthrough { "ON" } else { "OFF" }
+                            );
+                            return;
+                        }
+                        if rt.fallback_kb_passthrough
+                            && rt.platform.is_windows_live()
+                            && !rt.platform.is_parking_active()
+                            && !rt.input.modifiers().alt
+                        {
+                            if let Some(focused_id) = rt.wm.focused_id() {
+                                if let Some((vk, scancode)) = keycode_to_win32_vk(code) {
+                                    let txt = event.text.as_ref().map(|t| t.as_str());
+                                    rt.platform.forward_fallback_key(
+                                        focused_id,
+                                        vk,
+                                        scancode,
+                                        pressed,
+                                        txt,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if pressed {
+                        rt.handle_key(code, event_loop);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {

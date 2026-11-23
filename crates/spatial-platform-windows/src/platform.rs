@@ -13,6 +13,10 @@ use spatial_core::{
 
 use crate::capture::{SharedD3d11Producer, WindowWgcStream};
 use crate::hooks::WinEventWatcher;
+use crate::input::{
+    focus_target_window, forward_fallback_key as send_fallback_key, InputRoutingPreference,
+    NativeInputRouter,
+};
 use crate::journal::{
     default_journal_path, install_inprocess_recovery_hooks, restore_all_from_journal,
     restore_window_record, write_journal_atomic, ParkedWindowRecord,
@@ -25,7 +29,7 @@ use crate::window_enum::{enumerate_capturable_windows, Win32WindowInfo};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Configuration for initializing live Windows capture & window tracking (`P4-01`, `P4-02`).
+/// Configuration for initializing live Windows capture & window tracking (`P4-01`–`P4-03`).
 #[derive(Debug, Clone)]
 pub struct WindowsPlatformConfig {
     /// PCI VendorId of the active `wgpu` GPU adapter for shared D3D11 device matching.
@@ -40,6 +44,8 @@ pub struct WindowsPlatformConfig {
     pub max_windows: usize,
     /// Virtual display / off-viewport parking policy (`P4-02`).
     pub parking_preference: ParkingPreference,
+    /// Native OS pointer injection mode (`P4-03`).
+    pub input_preference: InputRoutingPreference,
     /// Optional override for the crash-recovery journal file (`active_windows.json`).
     pub journal_path: Option<PathBuf>,
 }
@@ -53,6 +59,7 @@ impl Default for WindowsPlatformConfig {
             title_filter: None,
             max_windows: 6,
             parking_preference: ParkingPreference::Auto,
+            input_preference: InputRoutingPreference::Auto,
             journal_path: None,
         }
     }
@@ -92,6 +99,7 @@ struct WindowsState {
     last_reconcile: Instant,
     cursor_locked: bool,
     parking_target: ActiveParkingTarget,
+    input_router: NativeInputRouter,
     journal_path: PathBuf,
     parked_records: BTreeMap<WindowSurfaceId, ParkedWindowRecord>,
     slot_counter: usize,
@@ -286,6 +294,7 @@ impl WindowsPlatform {
 
         let monitors = enumerate_monitors();
         let parking_target = resolve_parking_target(&monitors, config.parking_preference);
+        let input_router = NativeInputRouter::new(config.input_preference);
 
         let producer = SharedD3d11Producer::new(config.adapter_vendor_id, config.adapter_device_id)
             .map_err(PlatformError::Internal)?;
@@ -301,6 +310,7 @@ impl WindowsPlatform {
             last_reconcile: Instant::now(),
             cursor_locked: false,
             parking_target,
+            input_router,
             journal_path,
             parked_records: BTreeMap::new(),
             slot_counter: 0,
@@ -344,6 +354,32 @@ impl WindowsPlatform {
             .lock()
             .map(|g| g.0.parking_target != ActiveParkingTarget::Disabled)
             .unwrap_or(false)
+    }
+
+    /// Returns a human-readable description of the active input routing policy (`P4-03`).
+    pub fn input_routing_summary(&self) -> &'static str {
+        self.state
+            .lock()
+            .map(|g| g.0.input_router.preference().describe())
+            .unwrap_or("Unknown")
+    }
+
+    /// Forwards a keyboard key/character via `PostMessageW` when parking is disabled (`--parking none`).
+    pub fn forward_fallback_key(
+        &mut self,
+        id: WindowSurfaceId,
+        vk: u16,
+        scancode: u16,
+        pressed: bool,
+        text: Option<&str>,
+    ) {
+        if let Ok(guard) = self.state.lock() {
+            if let Some(win) = guard.0.windows.get(&id) {
+                if !win.popped_out && !win.metadata.requires_2d_fallback {
+                    send_fallback_key(win.hwnd, vk, scancode, pressed, text);
+                }
+            }
+        }
     }
 
     /// Blocks until the shared D3D11 fence reaches `value` (CPU fallback sync helper).
@@ -477,15 +513,26 @@ impl OsWindowController for WindowsPlatform {
             .state
             .lock()
             .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
-        if !guard.0.windows.contains_key(&id) {
-            return Err(PlatformError::WindowNotFound(id));
-        }
-        // In P4-02 (prior to P4-03 OS input forwarding), track focus inside the spatial
-        // compositor without calling SetForegroundWindow from background clicks.
-        if guard.0.focused_id != Some(id) {
-            guard.0.focused_id = Some(id);
-            guard
-                .0
+        let state = &mut guard.0;
+        let (hwnd, allow_os_fg) = {
+            let win = state
+                .windows
+                .get(&id)
+                .ok_or(PlatformError::WindowNotFound(id))?;
+            let parked = state.parking_target != ActiveParkingTarget::Disabled;
+            (
+                win.hwnd,
+                parked && !win.popped_out && !win.metadata.requires_2d_fallback,
+            )
+        };
+
+        // When the window is safely parked off Monitor 1, grant native OS foreground focus
+        // so real typing, IME, and shortcuts route natively without covering the 3D viewport.
+        let _ = focus_target_window(hwnd, allow_os_fg);
+
+        if state.focused_id != Some(id) {
+            state.focused_id = Some(id);
+            state
                 .pending_events
                 .push(OsWindowLifecycleEvent::FocusChanged(Some(id)));
         }
@@ -534,27 +581,80 @@ impl OsWindowController for WindowsPlatform {
 }
 
 impl OsInputRouter for WindowsPlatform {
-    fn route_pointer_move(&mut self, _hit: WindowSurfaceHit) -> Result<(), PlatformError> {
-        // Native OS cursor/SendInput passthrough arrives in P4-03.
-        Ok(())
+    fn route_pointer_move(&mut self, hit: WindowSurfaceHit) -> Result<(), PlatformError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
+        let WindowsState {
+            windows,
+            parking_target,
+            input_router,
+            ..
+        } = &mut guard.0;
+        let Some(win) = windows.get(&hit.window_id) else {
+            return Err(PlatformError::WindowNotFound(hit.window_id));
+        };
+        if win.popped_out || win.metadata.requires_2d_fallback {
+            return Ok(());
+        }
+        input_router
+            .route_move(win.hwnd, hit, parking_target)
+            .map_err(PlatformError::InputRoutingFailed)
     }
 
     fn route_pointer_button(
         &mut self,
-        _hit: WindowSurfaceHit,
-        _button: MouseButton,
-        _pressed: bool,
+        hit: WindowSurfaceHit,
+        button: MouseButton,
+        pressed: bool,
     ) -> Result<(), PlatformError> {
-        Ok(())
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
+        let WindowsState {
+            windows,
+            parking_target,
+            input_router,
+            ..
+        } = &mut guard.0;
+        let Some(win) = windows.get(&hit.window_id) else {
+            return Err(PlatformError::WindowNotFound(hit.window_id));
+        };
+        if win.popped_out || win.metadata.requires_2d_fallback {
+            return Ok(());
+        }
+        input_router
+            .route_button(win.hwnd, hit, button, pressed, parking_target)
+            .map_err(PlatformError::InputRoutingFailed)
     }
 
     fn route_pointer_scroll(
         &mut self,
-        _hit: WindowSurfaceHit,
-        _delta_x: f32,
-        _delta_y: f32,
+        hit: WindowSurfaceHit,
+        delta_x: f32,
+        delta_y: f32,
     ) -> Result<(), PlatformError> {
-        Ok(())
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
+        let WindowsState {
+            windows,
+            parking_target,
+            input_router,
+            ..
+        } = &mut guard.0;
+        let Some(win) = windows.get(&hit.window_id) else {
+            return Err(PlatformError::WindowNotFound(hit.window_id));
+        };
+        if win.popped_out || win.metadata.requires_2d_fallback {
+            return Ok(());
+        }
+        input_router
+            .route_scroll(win.hwnd, hit, delta_x, delta_y, parking_target)
+            .map_err(PlatformError::InputRoutingFailed)
     }
 
     fn set_camera_orbit_cursor_lock(&mut self, locked: bool) {

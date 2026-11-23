@@ -5,6 +5,8 @@ pub mod capture;
 #[cfg(windows)]
 pub mod hooks;
 #[cfg(windows)]
+pub mod input;
+#[cfg(windows)]
 pub mod journal;
 #[cfg(windows)]
 pub mod parking;
@@ -17,6 +19,8 @@ pub use spatial_core::{
     ExternalGpuTexture, OsInputRouter, OsWindowController, WindowCaptureProvider,
 };
 
+#[cfg(windows)]
+pub use input::InputRoutingPreference;
 #[cfg(windows)]
 pub use journal::{
     default_journal_path, restore_all_from_journal, run_watchdog_until_parent_exits,
