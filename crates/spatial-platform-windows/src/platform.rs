@@ -46,6 +46,8 @@ pub struct WindowsPlatformConfig {
     pub parking_preference: ParkingPreference,
     /// Native OS pointer injection mode (`P4-03`).
     pub input_preference: InputRoutingPreference,
+    /// Enable verbose `[Input]` console diagnostics on every click/scroll (`--debug-input`).
+    pub debug_input: bool,
     /// Optional override for the crash-recovery journal file (`active_windows.json`).
     pub journal_path: Option<PathBuf>,
 }
@@ -60,6 +62,7 @@ impl Default for WindowsPlatformConfig {
             max_windows: 6,
             parking_preference: ParkingPreference::Auto,
             input_preference: InputRoutingPreference::Auto,
+            debug_input: false,
             journal_path: None,
         }
     }
@@ -305,7 +308,7 @@ impl WindowsPlatform {
         let monitors = enumerate_monitors();
         let primary_work = primary_work_rect(&monitors);
         let parking_target = resolve_parking_target(&monitors, config.parking_preference);
-        let input_router = NativeInputRouter::new(config.input_preference);
+        let input_router = NativeInputRouter::new(config.input_preference, config.debug_input);
 
         let producer = SharedD3d11Producer::new(config.adapter_vendor_id, config.adapter_device_id)
             .map_err(PlatformError::Internal)?;
@@ -508,16 +511,38 @@ impl OsWindowController for WindowsPlatform {
         width_px: u32,
         height_px: u32,
     ) -> Result<(), PlatformError> {
-        let guard = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| PlatformError::Internal("WindowsPlatform mutex poisoned".into()))?;
-        let win = guard
-            .0
-            .windows
-            .get(&id)
-            .ok_or(PlatformError::WindowNotFound(id))?;
-        resize_window_hwnd(win.hwnd, width_px, height_px).map_err(PlatformError::Internal)
+        let state = &mut guard.0;
+        let (hwnd, title) = {
+            let win = state
+                .windows
+                .get(&id)
+                .ok_or(PlatformError::WindowNotFound(id))?;
+            if win.popped_out || win.metadata.requires_2d_fallback {
+                return Ok(());
+            }
+            (win.hwnd, win.metadata.title.clone())
+        };
+
+        // Snapshot pre-spatial desktop size & position before the first resize if not already
+        // journaled (e.g. `--parking none`), and never overwrite an existing original snapshot.
+        if !state.parked_records.contains_key(&id) {
+            let record = snapshot_window_record(
+                hwnd,
+                &title,
+                &state.parking_target,
+                state.primary_work_rect,
+            )
+            .map_err(PlatformError::Internal)?;
+            state.parked_records.insert(id, record);
+            state.flush_journal();
+        }
+
+        resize_window_hwnd(hwnd, width_px, height_px, &state.parking_target)
+            .map_err(PlatformError::Internal)
     }
 
     fn activate_window_focus(&mut self, id: WindowSurfaceId) -> Result<(), PlatformError> {
@@ -672,6 +697,9 @@ impl OsInputRouter for WindowsPlatform {
     fn set_camera_orbit_cursor_lock(&mut self, locked: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.0.cursor_locked = locked;
+            if locked {
+                guard.0.input_router.flush_cursor_return();
+            }
         }
     }
 }

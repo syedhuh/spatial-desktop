@@ -303,20 +303,76 @@ pub fn park_window_hwnd(
     Ok(true)
 }
 
-/// Resizes an OS window's outer pixel dimensions without disturbing z-order or focus.
-pub fn resize_window_hwnd(hwnd: isize, width_px: u32, height_px: u32) -> Result<(), String> {
-    unsafe {
-        SetWindowPos(
-            HWND(hwnd),
-            HWND::default(),
-            0,
-            0,
-            width_px.max(160) as i32,
-            height_px.max(100) as i32,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
+/// Clamps a requested resize `(width_px, height_px)` and shifts origin `(x, y)` so the window
+/// stays strictly inside `work_rect` (`[left, top, right, bottom]`).
+pub fn clamp_resize_rect_to_work_area(
+    cur_origin: (i32, i32),
+    req_size: [u32; 2],
+    work_rect: [i32; 4],
+) -> (i32, i32, i32, i32) {
+    let [wl, wt, wr, wb] = work_rect;
+    let work_w = (wr - wl).max(320);
+    let work_h = (wb - wt).max(220);
+    let w = (req_size[0].clamp(320, 3840) as i32).min(work_w);
+    let h = (req_size[1].clamp(220, 2160) as i32).min(work_h);
+    let max_x = (wr - w).max(wl);
+    let max_y = (wb - h).max(wt);
+    let x = cur_origin.0.clamp(wl, max_x);
+    let y = cur_origin.1.clamp(wt, max_y);
+    (x, y, w, h)
+}
+
+/// Resizes an OS window's outer pixel dimensions inside spatial space without disturbing
+/// z-order or focus. Keeps maximized windows restorable and bounds resizes inside the Virtual
+/// Display work area when hosted on Monitor 2.
+pub fn resize_window_hwnd(
+    hwnd: isize,
+    width_px: u32,
+    height_px: u32,
+    parking_target: &ActiveParkingTarget,
+) -> Result<(), String> {
+    let h = HWND(hwnd);
+    if unsafe { IsZoomed(h).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
     }
-    .map_err(|e| format!("SetWindowPos(resize HWND={hwnd}): {e}"))
+
+    if let ActiveParkingTarget::VirtualDisplay(mon) = parking_target {
+        let mut rect = RECT::default();
+        let cur_origin = if unsafe { GetWindowRect(h, &mut rect).is_ok() } {
+            (rect.left, rect.top)
+        } else {
+            (mon.work_rect[0], mon.work_rect[1])
+        };
+        let (x, y, w, height) =
+            clamp_resize_rect_to_work_area(cur_origin, [width_px, height_px], mon.work_rect);
+        unsafe {
+            SetWindowPos(
+                h,
+                HWND::default(),
+                x,
+                y,
+                w,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .map_err(|e| format!("SetWindowPos(resize VDD HWND={hwnd}): {e}"))
+    } else {
+        unsafe {
+            SetWindowPos(
+                h,
+                HWND::default(),
+                0,
+                0,
+                width_px.max(320) as i32,
+                height_px.max(220) as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .map_err(|e| format!("SetWindowPos(resize HWND={hwnd}): {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -401,5 +457,28 @@ mod tests {
         // Window already on Primary -> preserves original coordinates.
         let preserved = sanitize_restore_rect([120, 80, 1120, 780], &vdd, primary_work);
         assert_eq!(preserved, [120, 80, 1120, 780]);
+    }
+
+    #[test]
+    fn clamp_resize_rect_keeps_window_inside_virtual_display_work_area() {
+        let work = [1920, -1080, 3840, -48]; // 1920x1032 Monitor 2
+
+        // Oversized request is capped to Monitor 2 work area bounds.
+        assert_eq!(
+            clamp_resize_rect_to_work_area((1920, -1080), [2500, 1400], work),
+            (1920, -1080, 1920, 1032)
+        );
+
+        // Overflowing right/bottom shifts origin back inside Monitor 2 cleanly.
+        assert_eq!(
+            clamp_resize_rect_to_work_area((3100, -400), [1200, 700], work),
+            (2640, -748, 1200, 700)
+        );
+
+        // Undersized request obeys minimum 320x220 safety floor.
+        assert_eq!(
+            clamp_resize_rect_to_work_area((2000, -900), [80, 50], work),
+            (2000, -900, 320, 220)
+        );
     }
 }

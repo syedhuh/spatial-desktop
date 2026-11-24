@@ -40,6 +40,7 @@ pub enum PointerAction {
     AdjustDepth { delta_steps: f32 },
     AdjustCurvature { delta_steps: f32 },
     AdjustFov { delta_steps: f32 },
+    AdjustWindowSize { delta_steps: f32 },
     BeginWindowGrab,
     UpdateWindowGrab { dx_px: f32, dy_px: f32 },
     EndWindowGrab,
@@ -256,6 +257,10 @@ impl InputDisambiguator {
             PointerAction::AdjustFov {
                 delta_steps: delta_y,
             }
+        } else if self.modifiers.alt && self.modifiers.shift {
+            PointerAction::AdjustWindowSize {
+                delta_steps: delta_y,
+            }
         } else if self.modifiers.alt {
             PointerAction::AdjustDepth {
                 delta_steps: delta_y,
@@ -387,6 +392,17 @@ mod tests {
         assert_eq!(
             input.on_scroll(0.0, 1.5),
             PointerAction::AdjustFov { delta_steps: 1.5 }
+        );
+
+        // Alt + Shift + Scroll uniformly scales the target window.
+        input.set_modifiers(ModifiersState {
+            alt: true,
+            ctrl: false,
+            shift: true,
+        });
+        assert_eq!(
+            input.on_scroll(0.0, 2.0),
+            PointerAction::AdjustWindowSize { delta_steps: 2.0 }
         );
 
         // While orbiting with Right-Hold, scroll also adjusts camera FOV.

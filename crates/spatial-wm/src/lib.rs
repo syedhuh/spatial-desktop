@@ -16,6 +16,10 @@ pub use spatial_core::{
 };
 
 const DEFAULT_CAS_STRENGTH: f32 = 0.55;
+pub const MIN_PANEL_WIDTH_M: f32 = 0.35;
+pub const MAX_PANEL_WIDTH_M: f32 = 2.40;
+pub const MIN_PANEL_HEIGHT_M: f32 = 0.25;
+pub const MAX_PANEL_HEIGHT_M: f32 = 1.60;
 
 /// High-level spatial arrangement presets for floating OS windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,6 +34,8 @@ pub enum LayoutPreset {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpatialWindow {
     pub metadata: OsWindowMetadata,
+    /// Initial pixel dimensions when the window was first discovered (preserved for reset).
+    pub original_pixel_size: [u32; 2],
     pub pose: SpatialWindowPose,
     pub focus_tier: WindowFocusTier,
     pub cas_strength: f32,
@@ -97,8 +103,10 @@ impl SpatialWindowManager {
                     WindowFocusTier::PeripheralVisible
                 };
 
+                let original_pixel_size = metadata.pixel_size;
                 self.windows.push(SpatialWindow {
                     metadata,
+                    original_pixel_size,
                     pose,
                     focus_tier,
                     cas_strength: DEFAULT_CAS_STRENGTH,
@@ -109,8 +117,21 @@ impl SpatialWindowManager {
                 let id = metadata.id;
                 let requires_popout = metadata.requires_2d_fallback;
                 if let Some(win) = self.get_mut(id) {
-                    if win.metadata.pixel_size != metadata.pixel_size {
-                        win.pose.size_m = size_from_pixel_bounds(metadata.pixel_size);
+                    if win.metadata.pixel_size != metadata.pixel_size
+                        && metadata.pixel_size[0] > 0
+                        && metadata.pixel_size[1] > 0
+                    {
+                        let aspect =
+                            metadata.pixel_size[0] as f32 / metadata.pixel_size[1] as f32;
+                        let width =
+                            win.pose.size_m[0].clamp(MIN_PANEL_WIDTH_M, MAX_PANEL_WIDTH_M);
+                        let height = (width / aspect)
+                            .clamp(MIN_PANEL_HEIGHT_M, MAX_PANEL_HEIGHT_M);
+                        let adj_width = (height * aspect)
+                            .clamp(MIN_PANEL_WIDTH_M, MAX_PANEL_WIDTH_M);
+                        let adj_height = (adj_width / aspect)
+                            .clamp(MIN_PANEL_HEIGHT_M, MAX_PANEL_HEIGHT_M);
+                        win.pose.size_m = [adj_width, adj_height];
                         win.pose = win.pose.clamped();
                     }
                     win.metadata = metadata;
@@ -388,6 +409,52 @@ impl SpatialWindowManager {
         true
     }
 
+    /// Resizes a window's 3D panel dimensions independently and returns `(new_size_m, target_pixels)`.
+    pub fn resize_window_m(
+        &mut self,
+        id: WindowSurfaceId,
+        d_width_m: f32,
+        d_height_m: f32,
+    ) -> Option<([f32; 2], [u32; 2])> {
+        let win = self.get_mut(id)?;
+        win.pose.size_m[0] =
+            (win.pose.size_m[0] + d_width_m).clamp(MIN_PANEL_WIDTH_M, MAX_PANEL_WIDTH_M);
+        win.pose.size_m[1] =
+            (win.pose.size_m[1] + d_height_m).clamp(MIN_PANEL_HEIGHT_M, MAX_PANEL_HEIGHT_M);
+        win.pose = win.pose.clamped();
+        let px = target_pixels_for_panel(win.original_pixel_size, win.pose.size_m);
+        Some((win.pose.size_m, px))
+    }
+
+    /// Uniformly scales a window's 3D panel size while preserving aspect ratio, returning `(new_size_m, target_pixels)`.
+    pub fn scale_window_uniform(
+        &mut self,
+        id: WindowSurfaceId,
+        factor: f32,
+    ) -> Option<([f32; 2], [u32; 2])> {
+        let win = self.get_mut(id)?;
+        let f = factor.max(0.01);
+        let [w0, h0] = win.pose.size_m;
+        let min_f = (MIN_PANEL_WIDTH_M / w0.max(0.01)).max(MIN_PANEL_HEIGHT_M / h0.max(0.01));
+        let max_f = (MAX_PANEL_WIDTH_M / w0.max(0.01)).min(MAX_PANEL_HEIGHT_M / h0.max(0.01));
+        let clamped_f = f.clamp(min_f.min(1.0), max_f.max(1.0));
+        win.pose.size_m = [
+            (w0 * clamped_f).clamp(MIN_PANEL_WIDTH_M, MAX_PANEL_WIDTH_M),
+            (h0 * clamped_f).clamp(MIN_PANEL_HEIGHT_M, MAX_PANEL_HEIGHT_M),
+        ];
+        win.pose = win.pose.clamped();
+        let px = target_pixels_for_panel(win.original_pixel_size, win.pose.size_m);
+        Some((win.pose.size_m, px))
+    }
+
+    /// Restores a window's 3D panel size and target pixels back to its original pre-spatial dimensions.
+    pub fn reset_window_size(&mut self, id: WindowSurfaceId) -> Option<([f32; 2], [u32; 2])> {
+        let win = self.get_mut(id)?;
+        win.pose.size_m = size_from_pixel_bounds(win.original_pixel_size);
+        win.pose = win.pose.clamped();
+        Some((win.pose.size_m, win.original_pixel_size))
+    }
+
     /// Toggles a window between 3D spatial hosting and `Native2dPopOut` fallback.
     /// Returns `Some(true)` if now popped out, `Some(false)` if restored to 3D, or `None` if missing.
     pub fn toggle_native_2d_popout(&mut self, id: WindowSurfaceId) -> Option<bool> {
@@ -503,6 +570,14 @@ fn size_from_pixel_bounds(pixel_size: [u32; 2]) -> [f32; 2] {
     let width = 0.96_f32;
     let height = (width / aspect).clamp(0.32, 1.25);
     [width, height]
+}
+
+/// Maps physical 3D panel meters to sharp OS pixel dimensions proportional to the window's original pixel density.
+pub fn target_pixels_for_panel(original_pixel_size: [u32; 2], size_m: [f32; 2]) -> [u32; 2] {
+    let base_ppm = (original_pixel_size[0].max(320) as f32 / 0.96).clamp(900.0, 2000.0);
+    let w = (size_m[0] * base_ppm).round().clamp(320.0, 3840.0) as u32;
+    let h = (size_m[1] * base_ppm).round().clamp(220.0, 2160.0) as u32;
+    [w, h]
 }
 
 fn wrap_angle_rad(angle: f32) -> f32 {
@@ -784,5 +859,40 @@ mod tests {
 
         assert!((before[0] / before[1] - (1280.0 / 720.0)).abs() < 1e-3);
         assert!((after[0] - after[1]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spatial_resize_uniform_scale_preserves_aspect_and_resets_to_original() {
+        let mut wm = SpatialWindowManager::new();
+        let meta = make_meta(1, "SpatialResizable"); // 1920x1080 -> initial [0.96, 0.54]
+        wm.apply_lifecycle_event(OsWindowLifecycleEvent::Created(meta.clone()));
+        let id = WindowSurfaceId(1);
+        let init_size = wm.get(id).unwrap().pose.size_m;
+
+        // Freeform width/height drag resize
+        let (dragged_m, dragged_px) = wm.resize_window_m(id, 0.24, -0.04).unwrap();
+        assert!((dragged_m[0] - (init_size[0] + 0.24)).abs() < 1e-5);
+        assert!((dragged_m[1] - (init_size[1] - 0.04)).abs() < 1e-5);
+        assert!(dragged_px[0] > 1920);
+        assert!(dragged_px[1] < 1080);
+
+        // Uniform scroll scale preserves exact aspect ratio even when clamped
+        let aspect_before = dragged_m[0] / dragged_m[1];
+        let (scaled_m, _) = wm.scale_window_uniform(id, 1.25).unwrap();
+        assert!(((scaled_m[0] / scaled_m[1]) - aspect_before).abs() < 1e-4);
+
+        // OS Updated pixel_size change preserves user's scaled width rather than snapping back to 0.96
+        let mut os_meta = meta;
+        os_meta.pixel_size = [1600, 1000];
+        wm.apply_lifecycle_event(OsWindowLifecycleEvent::Updated(os_meta));
+        let after_update = wm.get(id).unwrap().pose.size_m;
+        assert!((after_update[0] - scaled_m[0]).abs() < 1e-4);
+        assert!((after_update[0] / after_update[1] - 1.6).abs() < 1e-3);
+
+        // Reset restores original pre-spatial panel size and pixel dimensions
+        let (reset_m, reset_px) = wm.reset_window_size(id).unwrap();
+        assert_eq!(reset_px, [1920, 1080]);
+        assert!((reset_m[0] - init_size[0]).abs() < 1e-5);
+        assert!((reset_m[1] - init_size[1]).abs() < 1e-5);
     }
 }

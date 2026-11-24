@@ -1,6 +1,8 @@
 //! Coordinate-mapped Win32 native pointer and keyboard input routing (`P4-03`).
 
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use spatial_core::{MouseButton, WindowSurfaceHit};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -13,14 +15,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, GetAncestor, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-    GetSystemMetrics, GetWindowRect, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    WindowFromPoint, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSCOMMAND, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    ChildWindowFromPointEx, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, PostMessageW, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, WindowFromPoint, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
+    CWP_SKIPTRANSPARENT, GA_ROOT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use crate::parking::ActiveParkingTarget;
@@ -397,29 +399,381 @@ struct PendingVddPress {
     last_sy: i32,
 }
 
+const CLICK_DEFERRED_RETURN_MS: u64 = 45;
+const SCROLL_DEFERRED_RETURN_MS: u64 = 35;
+
+enum VddDispatchCmd {
+    Click {
+        top_hwnd: isize,
+        bounds: [i32; 4],
+        start_sx: i32,
+        start_sy: i32,
+        end_sx: i32,
+        end_sy: i32,
+        button: MouseButton,
+        return_pt: Option<(i32, i32)>,
+        debug: bool,
+    },
+    Scroll {
+        top_hwnd: isize,
+        sx: i32,
+        sy: i32,
+        dx_ticks: i32,
+        dy_ticks: i32,
+        return_pt: Option<(i32, i32)>,
+        debug: bool,
+    },
+    FlushReturnNow,
+    Shutdown,
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    if hwnd.0 == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Computes 4 evenly spaced linear interpolation points ending at `end` for VDD drag strokes.
+#[inline]
+pub fn drag_interpolation_points(start: (i32, i32), end: (i32, i32)) -> [(i32, i32); 4] {
+    let mut pts = [(0, 0); 4];
+    for (i, slot) in pts.iter_mut().enumerate() {
+        let t = (i + 1) as f32 / 4.0;
+        let x = start.0 as f32 + (end.0 - start.0) as f32 * t;
+        let y = start.1 as f32 + (end.1 - start.1) as f32 * t;
+        *slot = (x.round() as i32, y.round() as i32);
+    }
+    pts[3] = end;
+    pts
+}
+
+struct VddWorkerState {
+    active_topmost: Option<isize>,
+    pending_return_pt: Option<(i32, i32)>,
+    return_deadline: Option<Instant>,
+    last_scroll_pos: Option<(isize, i32, i32)>,
+}
+
+impl VddWorkerState {
+    fn new() -> Self {
+        Self {
+            active_topmost: None,
+            pending_return_pt: None,
+            return_deadline: None,
+            last_scroll_pos: None,
+        }
+    }
+
+    fn flush_return(&mut self) {
+        if let Some(hwnd) = self.active_topmost.take() {
+            restore_window_notopmost(hwnd);
+        }
+        if let Some((rx, ry)) = self.pending_return_pt.take() {
+            unsafe {
+                let _ = SetCursorPos(rx, ry);
+            }
+        }
+        self.return_deadline = None;
+        self.last_scroll_pos = None;
+    }
+
+    fn switch_active_topmost(&mut self, top_hwnd: isize) {
+        if let Some(prev) = self.active_topmost {
+            if prev != top_hwnd {
+                restore_window_notopmost(prev);
+                promote_window_topmost_temp(top_hwnd);
+                self.active_topmost = Some(top_hwnd);
+            }
+        } else {
+            promote_window_topmost_temp(top_hwnd);
+            self.active_topmost = Some(top_hwnd);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_click(
+        &mut self,
+        top_hwnd: isize,
+        bounds: [i32; 4],
+        start_sx: i32,
+        start_sy: i32,
+        end_sx: i32,
+        end_sy: i32,
+        button: MouseButton,
+        return_pt: Option<(i32, i32)>,
+        debug: bool,
+    ) {
+        self.switch_active_topmost(top_hwnd);
+        if self.pending_return_pt.is_none() {
+            self.pending_return_pt = return_pt;
+        }
+        self.last_scroll_pos = None;
+
+        let (down_flag, up_flag, mouse_data) = match button {
+            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1_VAL as u32),
+            MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2_VAL as u32),
+        };
+
+        // Land cursor on target, emit an isolated 1-px relative MOVE so raw-input / Chromium CEF
+        // pointer trackers wake up cleanly, then settle on exact pixel before LEFTDOWN.
+        unsafe {
+            let _ = SetCursorPos(start_sx, start_sy);
+        }
+        let _ = send_virtual_desktop_mouse_events(&[MOUSEINPUT {
+            dx: 1,
+            dy: 0,
+            mouseData: 0,
+            dwFlags: MOUSEEVENTF_MOVE,
+            time: 0,
+            dwExtraInfo: 0,
+        }]);
+        thread::sleep(Duration::from_millis(4));
+        unsafe {
+            let _ = SetCursorPos(start_sx, start_sy);
+        }
+        thread::sleep(Duration::from_millis(8));
+
+        let mut debug_probe = None;
+        if debug {
+            let mut cur_pt = POINT::default();
+            let actual_cursor = if unsafe { GetCursorPos(&mut cur_pt).is_ok() } {
+                (cur_pt.x, cur_pt.y)
+            } else {
+                (i32::MIN, i32::MIN)
+            };
+            let hit_hwnd = unsafe {
+                WindowFromPoint(POINT {
+                    x: start_sx,
+                    y: start_sy,
+                })
+            };
+            let child_class = window_class_name(hit_hwnd);
+            let hit_root = if hit_hwnd.0 != 0 {
+                unsafe { GetAncestor(hit_hwnd, GA_ROOT) }
+            } else {
+                HWND::default()
+            };
+            debug_probe = Some((actual_cursor, hit_hwnd, child_class, hit_root));
+        }
+
+        if let Err(err) =
+            send_virtual_desktop_mouse_events(&[button_mouse_input(down_flag, mouse_data)])
+        {
+            if debug {
+                eprintln!("[Input] VDD down SendInput error: {err}");
+            }
+        }
+        // Hold > 1 full 60Hz frame so Chromium/CEF Renderer commits pointerdown before UP arrives.
+        thread::sleep(Duration::from_millis(20));
+
+        if is_vdd_drag((start_sx, start_sy), (end_sx, end_sy)) {
+            for (ix, iy) in drag_interpolation_points((start_sx, start_sy), (end_sx, end_sy)) {
+                unsafe {
+                    let _ = SetCursorPos(ix, iy);
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+
+        if let Err(err) =
+            send_virtual_desktop_mouse_events(&[button_mouse_input(up_flag, mouse_data)])
+        {
+            if debug {
+                eprintln!("[Input] VDD up SendInput error: {err}");
+            }
+        }
+
+        if let Some((actual_cursor, hit_hwnd, child_class, hit_root)) = debug_probe {
+            let fg_after = unsafe { GetForegroundWindow() };
+            println!(
+                "[Input] VDD click target=0x{:x} bounds={:?} pt=({},{}) cursor={:?} child=0x{:x}({}) hit_root=0x{:x} match={} fg_after=0x{:x}",
+                top_hwnd,
+                bounds,
+                start_sx,
+                start_sy,
+                actual_cursor,
+                hit_hwnd.0,
+                child_class,
+                hit_root.0,
+                hit_root.0 == top_hwnd,
+                fg_after.0
+            );
+        }
+
+        // Defer cursor snap-back so Spotify CEF finishes async Mojo hit-test / React click dispatch
+        // without premature WM_MOUSELEAVE, and double-clicks stay seamless on Monitor 2.
+        self.return_deadline = Some(Instant::now() + Duration::from_millis(CLICK_DEFERRED_RETURN_MS));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_scroll(
+        &mut self,
+        top_hwnd: isize,
+        sx: i32,
+        sy: i32,
+        dx_ticks: i32,
+        dy_ticks: i32,
+        return_pt: Option<(i32, i32)>,
+        debug: bool,
+    ) {
+        self.switch_active_topmost(top_hwnd);
+        if self.pending_return_pt.is_none() {
+            self.pending_return_pt = return_pt;
+        }
+
+        if self.last_scroll_pos != Some((top_hwnd, sx, sy)) {
+            unsafe {
+                let _ = SetCursorPos(sx, sy);
+            }
+            thread::sleep(Duration::from_millis(1));
+            self.last_scroll_pos = Some((top_hwnd, sx, sy));
+        }
+
+        let mut events = Vec::with_capacity(2);
+        if dy_ticks != 0 {
+            events.push(button_mouse_input(MOUSEEVENTF_WHEEL, dy_ticks as u32));
+        }
+        if dx_ticks != 0 {
+            events.push(button_mouse_input(MOUSEEVENTF_HWHEEL, dx_ticks as u32));
+        }
+        if let Err(err) = send_virtual_desktop_mouse_events(&events) {
+            if debug {
+                eprintln!("[Input] VDD scroll SendInput error: {err}");
+            }
+        }
+        self.return_deadline = Some(Instant::now() + Duration::from_millis(SCROLL_DEFERRED_RETURN_MS));
+    }
+}
+
+struct VddInputWorker {
+    tx: Sender<VddDispatchCmd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VddInputWorker {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<VddDispatchCmd>();
+        let handle = thread::Builder::new()
+            .name("spatial-vdd-input".to_string())
+            .spawn(move || {
+                let mut state = VddWorkerState::new();
+                loop {
+                    let cmd = match state.return_deadline {
+                        Some(deadline) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                state.flush_return();
+                                continue;
+                            }
+                            match rx.recv_timeout(deadline - now) {
+                                Ok(cmd) => cmd,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    state.flush_return();
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        None => match rx.recv() {
+                            Ok(cmd) => cmd,
+                            Err(_) => break,
+                        },
+                    };
+
+                    match cmd {
+                        VddDispatchCmd::Click {
+                            top_hwnd,
+                            bounds,
+                            start_sx,
+                            start_sy,
+                            end_sx,
+                            end_sy,
+                            button,
+                            return_pt,
+                            debug,
+                        } => state.handle_click(
+                            top_hwnd, bounds, start_sx, start_sy, end_sx, end_sy, button,
+                            return_pt, debug,
+                        ),
+                        VddDispatchCmd::Scroll {
+                            top_hwnd,
+                            sx,
+                            sy,
+                            dx_ticks,
+                            dy_ticks,
+                            return_pt,
+                            debug,
+                        } => state.handle_scroll(
+                            top_hwnd, sx, sy, dx_ticks, dy_ticks, return_pt, debug,
+                        ),
+                        VddDispatchCmd::FlushReturnNow => state.flush_return(),
+                        VddDispatchCmd::Shutdown => {
+                            state.flush_return();
+                            break;
+                        }
+                    }
+                }
+                state.flush_return();
+            })
+            .ok();
+        Self { tx, handle }
+    }
+
+    fn send(&self, cmd: VddDispatchCmd) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+impl Drop for VddInputWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(VddDispatchCmd::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Stateful hybrid Win32 input forwarder supporting both Virtual Display (`SendInput`)
 /// and Off-Viewport (`ChildWindowFromPointEx` + `PostMessageW`).
 pub struct NativeInputRouter {
     preference: InputRoutingPreference,
+    debug_input: bool,
     button_mask: usize,
     last_hover: Option<(isize, i32, i32)>,
     pending_vdd_press: Option<PendingVddPress>,
     last_safe_cursor: Option<(i32, i32)>,
+    worker: VddInputWorker,
 }
 
 impl NativeInputRouter {
-    pub fn new(preference: InputRoutingPreference) -> Self {
+    pub fn new(preference: InputRoutingPreference, debug_input: bool) -> Self {
         Self {
             preference,
+            debug_input,
             button_mask: 0,
             last_hover: None,
             pending_vdd_press: None,
             last_safe_cursor: None,
+            worker: VddInputWorker::spawn(),
         }
     }
 
     pub fn preference(&self) -> InputRoutingPreference {
         self.preference
+    }
+
+    /// Immediately cancels deferred cursor hold on Monitor 2 and returns the OS pointer to Monitor 1.
+    pub fn flush_cursor_return(&self) {
+        self.worker.send(VddDispatchCmd::FlushReturnNow);
     }
 
     fn capture_safe_return_cursor(
@@ -451,6 +805,7 @@ impl NativeInputRouter {
         let vscreen = query_virtual_screen_rect();
 
         if should_use_send_input(self.preference, parking_target, sx, sy, vscreen) {
+            let _ = self.capture_safe_return_cursor(parking_target);
             if let Some(ref mut pending) = self.pending_vdd_press {
                 if pending.top_hwnd == top_hwnd {
                     pending.last_sx = sx;
@@ -516,98 +871,25 @@ impl NativeInputRouter {
                 _ => (sx, sy, sx, sy),
             };
 
-            let (down_flag, up_flag, mouse_data) = match button {
-                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
-                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
-                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
-                MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1_VAL as u32),
-                MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2_VAL as u32),
-            };
-
             let return_pt = self.capture_safe_return_cursor(parking_target);
-            promote_window_topmost_temp(top_hwnd);
-
-            // Use direct SetCursorPos plus a 1px relative hardware move so Chromium/CEF apps
-            // (including Spotify) update their raw pointer tracker before DOWN arrives.
-            unsafe {
-                let _ = SetCursorPos(start_sx, start_sy);
-            }
-            let _ = send_virtual_desktop_mouse_events(&[
-                MOUSEINPUT {
-                    dx: 1,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-                MOUSEINPUT {
-                    dx: -1,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            ]);
-            std::thread::sleep(Duration::from_millis(4));
-
-            let mut cur_pt = POINT::default();
-            let actual_cursor = if unsafe { GetCursorPos(&mut cur_pt).is_ok() } {
-                (cur_pt.x, cur_pt.y)
-            } else {
-                (i32::MIN, i32::MIN)
-            };
-            let hit_hwnd = unsafe { WindowFromPoint(POINT { x: start_sx, y: start_sy }) };
-            let hit_root = if hit_hwnd.0 != 0 {
-                unsafe { GetAncestor(hit_hwnd, GA_ROOT) }
-            } else {
-                HWND::default()
-            };
-
-            let res = send_virtual_desktop_mouse_events(&[button_mouse_input(down_flag, mouse_data)]);
-            std::thread::sleep(Duration::from_millis(10));
-
-            if is_vdd_drag((start_sx, start_sy), (end_sx, end_sy)) {
-                let mid_x = (start_sx + end_sx) / 2;
-                let mid_y = (start_sy + end_sy) / 2;
-                unsafe {
-                    let _ = SetCursorPos(mid_x, mid_y);
-                }
-                std::thread::sleep(Duration::from_millis(3));
-                unsafe {
-                    let _ = SetCursorPos(end_sx, end_sy);
-                }
-            }
-            let _ = send_virtual_desktop_mouse_events(&[button_mouse_input(up_flag, mouse_data)]);
-            std::thread::sleep(Duration::from_millis(6));
-
-            let fg_after = unsafe { GetForegroundWindow() };
-            println!(
-                "[Input] VDD click target=0x{:x} bounds={:?} pt=({},{}) cursor={:?} hit_root=0x{:x} match={} fg_after=0x{:x}",
+            self.worker.send(VddDispatchCmd::Click {
                 top_hwnd,
                 bounds,
                 start_sx,
                 start_sy,
-                actual_cursor,
-                hit_root.0,
-                hit_root.0 == top_hwnd,
-                fg_after.0
-            );
-
-            restore_window_notopmost(top_hwnd);
-            if let Some((rx, ry)) = return_pt {
-                unsafe {
-                    let _ = SetCursorPos(rx, ry);
-                }
-            }
-            return res;
+                end_sx,
+                end_sy,
+                button,
+                return_pt,
+                debug: self.debug_input,
+            });
+            return Ok(());
         }
 
         let (child, cx, cy) = resolve_target_child_hwnd(HWND(top_hwnd), sx, sy);
         self.last_hover = Some((child.0, cx, cy));
 
-        if !pressed {
+        if !pressed && self.debug_input {
             println!(
                 "[Input] PostMessage click target=0x{:x} child=0x{:x} bounds={:?} local=({},{})",
                 top_hwnd, child.0, bounds, cx, cy
@@ -653,29 +935,17 @@ impl NativeInputRouter {
         }
 
         if should_use_send_input(self.preference, parking_target, sx, sy, vscreen) {
-            promote_window_topmost_temp(top_hwnd);
             let return_pt = self.capture_safe_return_cursor(parking_target);
-            unsafe {
-                let _ = SetCursorPos(sx, sy);
-            }
-            std::thread::sleep(Duration::from_millis(1));
-
-            let mut events = Vec::with_capacity(2);
-            if dy_ticks != 0 {
-                events.push(button_mouse_input(MOUSEEVENTF_WHEEL, dy_ticks as u32));
-            }
-            if dx_ticks != 0 {
-                events.push(button_mouse_input(MOUSEEVENTF_HWHEEL, dx_ticks as u32));
-            }
-            let res = send_virtual_desktop_mouse_events(&events);
-            std::thread::sleep(Duration::from_millis(1));
-            restore_window_notopmost(top_hwnd);
-            if let Some((rx, ry)) = return_pt {
-                unsafe {
-                    let _ = SetCursorPos(rx, ry);
-                }
-            }
-            return res;
+            self.worker.send(VddDispatchCmd::Scroll {
+                top_hwnd,
+                sx,
+                sy,
+                dx_ticks,
+                dy_ticks,
+                return_pt,
+                debug: self.debug_input,
+            });
+            return Ok(());
         }
 
         let (child, _, _) = resolve_target_child_hwnd(HWND(top_hwnd), sx, sy);
@@ -810,5 +1080,19 @@ mod tests {
         assert!(!is_vdd_drag((100, 100), (103, 98)));
         assert!(is_vdd_drag((100, 100), (112, 100)));
         assert!(is_vdd_drag((100, 100), (100, 90)));
+    }
+
+    #[test]
+    fn drag_interpolation_and_router_lifecycle_work_cleanly() {
+        let pts = drag_interpolation_points((100, 200), (200, 400));
+        assert_eq!(pts[0], (125, 250));
+        assert_eq!(pts[1], (150, 300));
+        assert_eq!(pts[2], (175, 350));
+        assert_eq!(pts[3], (200, 400));
+
+        let router = NativeInputRouter::new(InputRoutingPreference::Auto, false);
+        assert_eq!(router.preference(), InputRoutingPreference::Auto);
+        router.flush_cursor_return();
+        drop(router);
     }
 }

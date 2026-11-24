@@ -42,6 +42,12 @@ const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0028;
 const GRAB_SENSITIVITY_RAD_PER_PX: f32 = 0.0022;
 /// Window local tilt sensitivity in radians per pixel during `Shift + Grab-Bar Drag`.
 const TILT_SENSITIVITY_RAD_PER_PX: f32 = 0.0030;
+/// Window spatial resize sensitivity in meters per pixel during `Ctrl + Alt + Left-Drag`.
+const RESIZE_SENSITIVITY_M_PER_PX: f32 = 0.0020;
+/// Uniform scale factor per scroll detent during `Alt + Shift + Scroll`.
+const RESIZE_SCROLL_STEP_FACTOR: f32 = 0.08;
+/// Minimum interval (ms) between live OS `SetWindowPos` resize calls while dragging.
+const OS_RESIZE_THROTTLE_MS: u64 = 60;
 /// Window local yaw/pitch step in degrees per `Ctrl + Alt + Arrow` keypress.
 const TILT_STEP_DEG: f32 = 5.0;
 /// Depth step per scroll wheel detent when `Alt + Scroll` is held.
@@ -66,6 +72,8 @@ struct LaunchArgs {
     auto_vdd: bool,
     #[cfg(windows)]
     no_auto_extend: bool,
+    #[cfg(windows)]
+    debug_input: bool,
     #[cfg(windows)]
     recover_only: bool,
     #[cfg(windows)]
@@ -95,6 +103,8 @@ impl Default for LaunchArgs {
             auto_vdd: false,
             #[cfg(windows)]
             no_auto_extend: false,
+            #[cfg(windows)]
+            debug_input: false,
             #[cfg(windows)]
             recover_only: false,
             #[cfg(windows)]
@@ -169,6 +179,10 @@ impl LaunchArgs {
                 #[cfg(windows)]
                 "--no-auto-extend" => {
                     cfg.no_auto_extend = true;
+                }
+                #[cfg(windows)]
+                "--debug-input" => {
+                    cfg.debug_input = true;
                 }
                 #[cfg(windows)]
                 "--recover" => {
@@ -455,6 +469,7 @@ fn build_platform(
             max_windows: args.max_windows,
             parking_preference: args.parking,
             input_preference: args.input_mode,
+            debug_input: args.debug_input,
             journal_path: None,
         };
         match WindowsPlatform::new(cfg) {
@@ -568,12 +583,18 @@ struct AppRuntime {
     popped_out_windows: Vec<WindowSurfaceId>,
     current_hover: Option<DetailedPanelHit>,
     grabbed_window: Option<WindowSurfaceId>,
+    pending_os_resize: Option<(WindowSurfaceId, [u32; 2])>,
+    last_os_resize_sent: Instant,
     dock: SpatialDock,
     dock_visible: bool,
     dock_hover_uv: Option<(f32, f32)>,
     show_cas: bool,
     gentle_arc_mode: bool,
     invert_orbit_drag: bool,
+    #[cfg(windows)]
+    debug_input: bool,
+    #[cfg(windows)]
+    pending_wgc_click_check: Option<(WindowSurfaceId, u64, Instant)>,
     #[cfg(windows)]
     fallback_kb_passthrough: bool,
     #[cfg(windows)]
@@ -651,7 +672,7 @@ impl AppRuntime {
             println!("  Journal      : {}", win_p.journal_path().display());
         }
         println!(
-            "  Windows      : {} window(s) (CLI: --windows | --mock | --windowed | --auto-vdd | --parking auto|vdd|offscreen|none)",
+            "  Windows      : {} window(s) (CLI: --windows | --mock | --windowed | --auto-vdd | --debug-input | --parking auto|vdd|offscreen|none)",
             wm.windows().len()
         );
         for (i, w) in wm.windows().iter().enumerate() {
@@ -674,11 +695,11 @@ impl AppRuntime {
         println!("  [Right-Drag]           : Orbit camera (inverted by default; toggle with [Ctrl+Alt+I])");
         println!("  [Right-Click]          : Route right-click to live window (or quick menu on empty space)");
         println!("  [Left-Click]           : Full live app interaction (including tabs & close buttons)");
-        println!("  [Alt + Left-Drag]      : Move window in 3D | [Alt + Shift + Left-Drag] : Rotate window");
-        println!("  [Scroll]               : Window scroll | Alt Depth | Ctrl Curve | RMB/Ctrl+Shift FOV");
+        println!("  [Alt + Left-Drag]      : Move | [Alt+Shift] Rotate | [Ctrl+Alt] Resize (restores on exit)");
+        println!("  [Scroll]               : Hover scroll | Alt Depth | Ctrl Curve | Alt+Shift Scale | RMB FOV");
         println!("  [Ctrl+Alt+1 / 2 / 3]   : Rectilinear (68d) / Balanced (110d) / Wide Cockpit (150d)");
         println!("  [Ctrl+Alt+P / Q / E]   : Layout Cockpit 3-Slot / Side-by-Side 2-Slot / Free 3D Studio");
-        println!("  [Ctrl+Alt+Arrows / 0]  : Rotate hovered/focused window (±5 deg) / Reset rotation");
+        println!("  [Ctrl+Alt+Arrows / 0]  : Rotate window (±5 deg) / Reset tilt | [Backspace] Reset size");
         println!("  [Ctrl+Alt+[ / ]]       : Cycle focused window backward / forward");
         println!("  [Ctrl+Alt+C / S / M]   : Toggle CAS / Curvature (1.0 vs 0.6) / Auto-Return mode");
         println!("  [Ctrl+Alt+N / Shift+N] : Pop out focused window to 2D / Restore popped window to 3D");
@@ -703,12 +724,18 @@ impl AppRuntime {
             popped_out_windows: Vec::new(),
             current_hover: None,
             grabbed_window: None,
+            pending_os_resize: None,
+            last_os_resize_sent: now,
             dock: SpatialDock::new(),
             dock_visible: true,
             dock_hover_uv: None,
             show_cas: true,
             gentle_arc_mode: false,
             invert_orbit_drag: true,
+            #[cfg(windows)]
+            debug_input: args.debug_input,
+            #[cfg(windows)]
+            pending_wgc_click_check: None,
             #[cfg(windows)]
             fallback_kb_passthrough: false,
             #[cfg(windows)]
@@ -929,6 +956,12 @@ impl AppRuntime {
                         {
                             eprintln!("[Input] route_pointer_button({win_id:?}) error: {err}", win_id = hit.surface_hit.window_id);
                         }
+                        #[cfg(windows)]
+                        if !pressed && self.debug_input {
+                            let win_id = hit.surface_hit.window_id;
+                            let seq = self.last_frame_seqs.get(&win_id).copied().unwrap_or(0);
+                            self.pending_wgc_click_check = Some((win_id, seq, Instant::now()));
+                        }
                     }
                 }
                 PointerAction::PassScroll { delta_x, delta_y } => {
@@ -968,6 +1001,20 @@ impl AppRuntime {
                     self.camera
                         .adjust_fov_deg(-delta_steps * FOV_STEP_PER_SCROLL_DEG);
                 }
+                PointerAction::AdjustWindowSize { delta_steps } => {
+                    self.refresh_hover();
+                    if let Some(id) = self
+                        .current_hover
+                        .map(|h| h.surface_hit.window_id)
+                        .or_else(|| self.wm.focused_id())
+                    {
+                        let factor = (1.0 + delta_steps * RESIZE_SCROLL_STEP_FACTOR).clamp(0.75, 1.30);
+                        if let Some((_, [w, h])) = self.wm.scale_window_uniform(id, factor) {
+                            let _ = self.platform.request_pixel_resize(id, w, h);
+                            self.last_os_resize_sent = Instant::now();
+                        }
+                    }
+                }
                 PointerAction::BeginWindowGrab => {
                     self.refresh_hover();
                     if let Some(hit) = self.current_hover {
@@ -981,7 +1028,24 @@ impl AppRuntime {
                 }
                 PointerAction::UpdateWindowGrab { dx_px, dy_px } => {
                     if let Some(id) = self.grabbed_window {
-                        if self.input.modifiers().shift {
+                        let mods = self.input.modifiers();
+                        if mods.ctrl {
+                            if let Some((_, [w, h])) = self.wm.resize_window_m(
+                                id,
+                                dx_px * RESIZE_SENSITIVITY_M_PER_PX,
+                                dy_px * RESIZE_SENSITIVITY_M_PER_PX,
+                            ) {
+                                if self.last_os_resize_sent.elapsed()
+                                    >= std::time::Duration::from_millis(OS_RESIZE_THROTTLE_MS)
+                                {
+                                    let _ = self.platform.request_pixel_resize(id, w, h);
+                                    self.pending_os_resize = None;
+                                    self.last_os_resize_sent = Instant::now();
+                                } else {
+                                    self.pending_os_resize = Some((id, [w, h]));
+                                }
+                            }
+                        } else if mods.shift {
                             self.wm.adjust_window_tilt(
                                 id,
                                 -dx_px * TILT_SENSITIVITY_RAD_PER_PX,
@@ -997,6 +1061,10 @@ impl AppRuntime {
                     }
                 }
                 PointerAction::EndWindowGrab => {
+                    if let Some((id, [w, h])) = self.pending_os_resize.take() {
+                        let _ = self.platform.request_pixel_resize(id, w, h);
+                        self.last_os_resize_sent = Instant::now();
+                    }
                     self.grabbed_window = None;
                 }
             }
@@ -1034,6 +1102,7 @@ impl AppRuntime {
                     GlobalHotkey::TiltUp => KeyCode::ArrowUp,
                     GlobalHotkey::TiltDown => KeyCode::ArrowDown,
                     GlobalHotkey::ResetTilt => KeyCode::Digit0,
+                    GlobalHotkey::ResetWindowSize => KeyCode::Backspace,
                     GlobalHotkey::ToggleCas => KeyCode::KeyC,
                     GlobalHotkey::ToggleCurvature => KeyCode::KeyS,
                     GlobalHotkey::CycleAutoReturn => KeyCode::KeyM,
@@ -1179,7 +1248,7 @@ impl AppRuntime {
                     }
                 }
             }
-            KeyCode::Digit0 | KeyCode::Backspace => {
+            KeyCode::Digit0 => {
                 self.refresh_hover();
                 if let Some(id) = self
                     .current_hover
@@ -1188,6 +1257,20 @@ impl AppRuntime {
                 {
                     if self.wm.reset_window_tilt(id) {
                         println!("[WM] Reset tilt -> {:?} (0.0 deg)", id);
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                self.refresh_hover();
+                if let Some(id) = self
+                    .current_hover
+                    .map(|h| h.surface_hit.window_id)
+                    .or_else(|| self.wm.focused_id())
+                {
+                    if let Some((_, [orig_w, orig_h])) = self.wm.reset_window_size(id) {
+                        let _ = self.platform.request_pixel_resize(id, orig_w, orig_h);
+                        self.last_os_resize_sent = Instant::now();
+                        println!("[WM] Reset spatial size -> {:?} ({}x{})", id, orig_w, orig_h);
                     }
                 }
             }
@@ -1351,6 +1434,27 @@ impl AppRuntime {
                 };
                 self.renderer.sync_window_texture(id, &frame);
                 self.last_frame_seqs.insert(id, seq);
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some((cid, seq_before, clicked_at)) = self.pending_wgc_click_check {
+            if clicked_at.elapsed() >= std::time::Duration::from_millis(300) {
+                self.pending_wgc_click_check = None;
+                let seq_after = self.last_frame_seqs.get(&cid).copied().unwrap_or(0);
+                let title = self
+                    .wm
+                    .get(cid)
+                    .map(|w| w.metadata.title.as_str())
+                    .unwrap_or("Unknown");
+                println!(
+                    "[Debug-WGC] Click repaint check for '{}' ({:?}): frame_seq {} -> {} (+{})",
+                    title,
+                    cid,
+                    seq_before,
+                    seq_after,
+                    seq_after.saturating_sub(seq_before)
+                );
             }
         }
 

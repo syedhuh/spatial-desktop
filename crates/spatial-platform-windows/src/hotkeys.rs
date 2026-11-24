@@ -56,6 +56,7 @@ pub enum GlobalHotkey {
     TiltUp,
     TiltDown,
     ResetTilt,
+    ResetWindowSize,
     ToggleCas,
     ToggleCurvature,
     CycleAutoReturn,
@@ -93,7 +94,7 @@ const HOTKEY_BINDINGS: &[(i32, GlobalHotkey)] = &[
     (VK_UP, GlobalHotkey::TiltUp),
     (VK_DOWN, GlobalHotkey::TiltDown),
     (0x30, GlobalHotkey::ResetTilt),              // '0'
-    (VK_BACK, GlobalHotkey::ResetTilt),
+    (VK_BACK, GlobalHotkey::ResetWindowSize),     // Backspace
     (0x43, GlobalHotkey::ToggleCas),              // 'C'
     (0x53, GlobalHotkey::ToggleCurvature),        // 'S'
     (0x4D, GlobalHotkey::CycleAutoReturn),        // 'M'
